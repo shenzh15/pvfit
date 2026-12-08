@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import mplhep as hep
 import numpy as np
 import pandas as pd
 from matplotlib.ticker import (
@@ -21,6 +20,7 @@ from matplotlib.ticker import (
     StrMethodFormatter,
 )
 
+from .lhcb2_style import lhcb2_style
 from .utils import calculate_clopper_pearson_errors, find_best_match
 
 
@@ -557,27 +557,7 @@ def _plot_rate_series_lhcb2(
         raise ValueError("Rate plot ymax must include all displayed central values")
     plot_file = output_path / f"{stem}.pdf"
 
-    with plt.rc_context():
-        hep.style.use(hep.style.LHCb2)
-        # Compact paper styling: thin frames and short inward ticks.
-        plt.rcParams.update(
-            {
-                "axes.linewidth": 0.7,
-                "font.weight": "normal",
-                "xtick.top": False,
-                "ytick.right": False,
-                "xtick.major.size": 4.5,
-                "ytick.major.size": 4.5,
-                "xtick.minor.size": 2.2,
-                "ytick.minor.size": 2.2,
-                "xtick.major.width": 0.65,
-                "ytick.major.width": 0.65,
-                "xtick.minor.width": 0.55,
-                "ytick.minor.width": 0.55,
-                "xtick.major.pad": 3,
-                "ytick.major.pad": 3,
-            }
-        )
+    with lhcb2_style():
         fig, ax = plt.subplots(figsize=(6.6, 4.6))
         if spectrum is not None and not spectrum.empty:
             # Scale only the background shape, independently of the rate.

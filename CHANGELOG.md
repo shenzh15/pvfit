@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Add the merge-distance diagnostic (pull request #1): selecting `merge_rate`
+  also writes the signed Δz and Δt of every pair of true vertices merged into
+  one reconstructed vertex, as a pair CSV, a JSON summary and an LHCb2-style
+  figure of the joint Δz–Δt counts with both projections. Share one LHCb2
+  style helper between the rate, event-histogram and merge-distance figures.
+
 - Add `truth_only` and `single_column` options to `plot_event_histogram`. The
   single-column layout is 85 mm wide, has no title, marks only the true
   vertices and passes the PDF through Ghostscript (`gs`) to embed its fonts.

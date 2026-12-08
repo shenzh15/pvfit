@@ -7,9 +7,26 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 
 from .accumulator_base import Accumulator
 from .events import list_event_ids, read_events
+from .lhcb2_style import lhcb2_style
+
+# Figure windows (+/-) and bin widths; the CSV keeps every pair, tails included.
+Z_WINDOW_MM, Z_BIN_MM = 3.0, 0.1
+T_WINDOW_NS, T_BIN_NS = 0.1, 0.0025
+# Projection fill: a light face, hatching and outline in the same hue.
+PROJECTION_STYLE = {
+    "facecolor": "#c6dbef",
+    "hatch": "////",
+    "hatchcolor": "#4a7fb5",
+    "linecolor": "#08306b",
+}
+
+
+def _edges(window, width):
+    return np.linspace(-window, window, round(2 * window / width) + 1)
 
 
 def _true_vertices_with_recall_above(rec_tracks, true_track_sets, recall_threshold):
@@ -122,8 +139,9 @@ def analyze_merge_distance(hdf5_path, output_dir, recall_threshold, method_name)
 def write_merge_distance(rows, hdf5_path, output_dir, recall_threshold, method_name):
     """Write raw pairs and the z, joint (z,t), and horizontal t count projections.
 
-    Plot windows follow the reference figure: +/-3 mm and +/-0.1 ns. CSV keeps
-    every pair, including tails/nonfinite coordinates; JSON records exclusions.
+    Plot windows are +/-Z_WINDOW_MM and +/-T_WINDOW_NS in Z_BIN_MM and T_BIN_NS
+    bins. CSV keeps every pair, including tails/nonfinite coordinates; JSON
+    records exclusions.
     No track-multiplicity plotting cut is imposed on this pair diagnostic.
     """
     output = Path(output_dir)
@@ -144,8 +162,8 @@ def write_merge_distance(rows, hdf5_path, output_dir, recall_threshold, method_n
     t = np.array([row["delta_t_ns"] for row in rows])
     finite = np.isfinite(z) & np.isfinite(t)
     z, t = z[finite], t[finite]
-    z_edges = np.linspace(-3, 3, 41)
-    t_edges = np.linspace(-0.1, 0.1, 41)
+    z_edges = _edges(Z_WINDOW_MM, Z_BIN_MM)
+    t_edges = _edges(T_WINDOW_NS, T_BIN_NS)
     in_z = (z >= z_edges[0]) & (z <= z_edges[-1])
     in_t = (t >= t_edges[0]) & (t <= t_edges[-1])
     summary = {
@@ -166,58 +184,107 @@ def write_merge_distance(rows, hdf5_path, output_dir, recall_threshold, method_n
     }
     output_file("json").write_text(json.dumps(summary, indent=2) + "\n")
 
-    with plt.style.context("default"):
-        fig = plt.figure(figsize=(11, 8.5), layout="constrained")
-        grid = fig.add_gridspec(2, 4)
-        ax_z = fig.add_subplot(grid[0, :2])
-        ax_joint = fig.add_subplot(grid[0, 2:])
-        ax_t = fig.add_subplot(grid[1, 1:3])
-        ax_z.hist(z, bins=z_edges, color="steelblue", edgecolor="black", alpha=0.7)
-        joint = ax_joint.hist2d(z, t, bins=(z_edges, t_edges), cmap="viridis")
-        fig.colorbar(joint[3], ax=ax_joint, label="Counts")
-        ax_t.hist(
-            t,
-            bins=t_edges,
-            orientation="horizontal",
-            color="coral",
-            edgecolor="black",
-            alpha=0.7,
-        )
-        ax_z.set(
-            xlabel=r"$\Delta z$ (mm)",
-            ylabel="Counts",
-            xlim=(-3, 3),
-            title="(a) Longitudinal separation",
-        )
-        ax_joint.set(
-            xlabel=r"$\Delta z$ (mm)",
-            ylabel=r"$\Delta t$ (ns)",
-            title="(b) Joint separation distribution",
-        )
-        ax_t.set(
-            xlabel="Counts",
-            ylabel=r"$\Delta t$ (ns)",
-            ylim=(-0.1, 0.1),
-            title="(c) Temporal separation",
-        )
-        for ax in (ax_z, ax_joint, ax_t):
-            ax.grid(alpha=0.2)
-            if not len(z):
-                ax.text(
-                    0.5,
-                    0.5,
-                    "No finite merged pairs",
-                    ha="center",
-                    va="center",
-                    transform=ax.transAxes,
-                )
-        fig.suptitle(
-            f"Merged true-vertex pairs — {method_name}, track-based "
-            f"(recall ≥ {recall_threshold:g})\n"
-            f"{len(z)} finite pairs; counts, not probability density"
-        )
-        fig.savefig(output_file("pdf"))
-        fig.savefig(output_file("png"), dpi=160)
-        plt.close(fig)
+    _plot_merge_distance(z, t, z_edges, t_edges, output_file)
     print(f"Merge distance: {len(rows)} pairs; outputs in {output / stem}.*")
     return summary
+
+
+def _draw_projection(axis, counts, edges, orientation, style):
+    """A filled, optionally hatched histogram with a solid outline."""
+    axis.stairs(
+        counts,
+        edges,
+        orientation=orientation,
+        fill=True,
+        facecolor=style["facecolor"],
+        edgecolor=style["hatchcolor"],
+        hatch=style["hatch"],
+        linewidth=0,
+    )
+    axis.stairs(
+        counts,
+        edges,
+        orientation=orientation,
+        color=style["linecolor"],
+        linewidth=0.9,
+    )
+
+
+def _plot_merge_distance(z, t, z_edges, t_edges, output_file):
+    """Joint (dz, dt) counts: dz projection above, dt projection on the left
+    (growing leftwards), vertical colour bar on the right."""
+    z_counts, _ = np.histogram(z, bins=z_edges)
+    t_counts, _ = np.histogram(t, bins=t_edges)
+    joint, _, _ = np.histogram2d(z, t, bins=(z_edges, t_edges))
+    joint[joint == 0] = np.nan  # leave empty bins white
+
+    with lhcb2_style():
+        fig = plt.figure(figsize=(9.2, 7.6))
+        grid = fig.add_gridspec(
+            2,
+            3,
+            width_ratios=(1.35, 4, 0.14),
+            height_ratios=(1.35, 4),
+            wspace=0.05,
+            hspace=0.05,
+        )
+        ax = fig.add_subplot(grid[1, 1])
+        ax_z = fig.add_subplot(grid[0, 1], sharex=ax)
+        ax_t = fig.add_subplot(grid[1, 0], sharey=ax)
+        cbar_axes = fig.add_subplot(grid[1, 2])
+
+        mesh = ax.pcolormesh(
+            z_edges,
+            t_edges,
+            joint.T,
+            cmap="jet",
+            shading="flat",
+            rasterized=True,
+        )
+        _draw_projection(ax_z, z_counts, z_edges, "vertical", PROJECTION_STYLE)
+        _draw_projection(ax_t, t_counts, t_edges, "horizontal", PROJECTION_STYLE)
+
+        ax.set_xlim(z_edges[0], z_edges[-1])
+        ax.set_ylim(t_edges[0], t_edges[-1])
+        ax.set_xlabel(r"$\Delta z$ [mm]", fontsize=18, labelpad=4)
+        ax_t.set_ylabel(r"$\Delta t$ [ns]", fontsize=18, labelpad=4)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 2.5, 5, 10]))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=6))
+        ax_z.set_ylabel("Entries", fontsize=14, labelpad=4)
+        ax_t.set_xlabel("Entries", fontsize=14, labelpad=4)
+        z_top = max(z_counts.max(initial=0), 1)
+        t_top = max(t_counts.max(initial=0), 1)
+        ax_z.set_ylim(0, 1.08 * z_top)
+        ax_t.set_xlim(1.08 * t_top, 0)  # reversed: counts grow leftwards
+        ax_z.yaxis.set_major_locator(MaxNLocator(nbins=3, min_n_ticks=2))
+        # Drop the zero tick: it would sit against the joint panel's first label.
+        ax_t.xaxis.set_major_locator(MaxNLocator(nbins=3, prune="lower"))
+        ax_z.tick_params(axis="x", labelbottom=False)
+        ax.tick_params(axis="y", labelleft=False)
+        for axis in (ax, ax_z, ax_t):
+            axis.xaxis.set_minor_locator(AutoMinorLocator(5))
+            axis.yaxis.set_minor_locator(AutoMinorLocator(5))
+            axis.tick_params(axis="both", which="major", labelsize=12)
+            axis.grid(False)
+        ax.tick_params(axis="x", which="major", labelsize=14)
+        ax_t.tick_params(axis="y", which="major", labelsize=14)
+
+        cbar = fig.colorbar(mesh, cax=cbar_axes)
+        cbar.set_label("Entries", fontsize=14, labelpad=4)
+        cbar.ax.tick_params(labelsize=11, length=3, width=0.55, pad=2)
+        cbar.ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        cbar.outline.set_linewidth(0.6)
+        if not len(z):
+            mesh.set_clim(0, 1)  # an all-empty mesh has no colour range
+            ax.text(
+                0.5,
+                0.5,
+                "No finite merged pairs",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                fontsize=14,
+            )
+        fig.savefig(output_file("pdf"), bbox_inches="tight", pad_inches=0.04)
+        fig.savefig(output_file("png"), dpi=240, bbox_inches="tight", pad_inches=0.04)
+        plt.close(fig)

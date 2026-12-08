@@ -22,10 +22,11 @@ import h5py
 import matplotlib.patches as patches
 import matplotlib.patheffects as path_effects
 import matplotlib.pyplot as plt
-import mplhep as hep
 import numpy as np
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator
 from matplotlib.transforms import ScaledTranslation
+
+from .lhcb2_style import lhcb2_style
 
 
 def _read_points(event_group, group_name, *optional, z="z", t="t"):
@@ -214,27 +215,7 @@ def plot_event_histogram(
         f"z_bins={len(z_edges) - 1}, t_bins={len(t_edges) - 1}"
     )
 
-    with plt.rc_context():
-        hep.style.use(hep.style.LHCb2)
-        # Match the compact typography and inward ticks of the rate figures.
-        plt.rcParams.update(
-            {
-                "axes.linewidth": 0.7,
-                "font.weight": "normal",
-                "xtick.top": False,
-                "ytick.right": False,
-                "xtick.major.size": 4.5,
-                "ytick.major.size": 4.5,
-                "xtick.minor.size": 2.2,
-                "ytick.minor.size": 2.2,
-                "xtick.major.width": 0.65,
-                "ytick.major.width": 0.65,
-                "xtick.minor.width": 0.55,
-                "ytick.minor.width": 0.55,
-                "xtick.major.pad": 3,
-                "ytick.major.pad": 3,
-            }
-        )
+    with lhcb2_style():
         if single_column:
             plt.rcParams.update(
                 {

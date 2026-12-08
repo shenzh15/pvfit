@@ -147,8 +147,9 @@ CSV files retain the complete counts and errors for each definition.
 
 Selecting `merge_rate` also collects pairs in the existing single-pass
 accumulator pipeline (including parallel batches) and writes `merge_distance_<method>_track_based.pdf`
-and `.png`: the signed true-pair Δz projection (mm), joint Δz–Δt counts, and
-horizontal Δt projection (ns). It reuses the track-based merge definition and
+and `.png` in the LHCb2 style: the joint Δz–Δt counts of the signed true pairs,
+with the Δz projection above, the Δt projection on its left and the colour bar
+on its right. It reuses the track-based merge definition and
 `recall_threshold`; it does not change the rate or matching definitions. These
 are separations **between true vertices sharing a reconstructed merge**, not
 reconstructed-minus-true residuals or distances between arbitrary neighbours.
@@ -159,7 +160,8 @@ The sign is higher true-row index minus lower index, without sorting by z or
 mirroring pairs. This diagnostic has no track-multiplicity bin cut. The `.csv`
 keeps all pairs and their file-local HDF5 event groups/true indices. The `.json`
 records input path, counting/sign convention, thresholds, nonfinite exclusions,
-bin edges and visible counts. Figure windows are ±3 mm and ±0.1 ns; projection
+bin edges and visible counts. Figure windows are ±3 mm and ±0.1 ns, in 0.1 mm
+and 2.5 ps bins; projection
 counts include finite pairs outside the *other* coordinate's window, while the
 joint panel includes only pairs inside both. Tails remain in the CSV. Empty
 samples produce labelled empty plots. This plot uses track matching only;
