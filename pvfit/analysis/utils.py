@@ -259,6 +259,9 @@ def claim_vertex_matches(rec_vertices):
 
     Every candidate pair is proposed at most once, with no iteration/retry cap.
     Input candidate metadata is read only, preserving merge/split associations.
+
+    The distances only need to be mutually orderable: any score where smaller
+    is better works, e.g. the tuples of :func:`claim_vertices_by_overlap`.
     """
     # candidates[true_id]: that true's eligible (distance, rec_id) options.
     # distances_by_rec[rec_id]: read-only true_id -> distance lookup, used to
@@ -311,6 +314,36 @@ def claim_vertex_matches(rec_vertices):
                 pending.append(true_id)  # Rejected applicant tries next.
 
     return matches
+
+
+def claim_vertices_by_overlap(rec_tracks, true_tracks, min_shared_tracks):
+    """Return event-local {rec_index: true_index} one-to-one claims by shared tracks.
+
+    Every reconstructed and true vertex sharing at least ``min_shared_tracks``
+    tracks is a candidate pair; no recall or purity threshold applies. The pairs
+    compete through :func:`claim_vertex_matches` with the score (-shared,
+    union): more shared tracks win, and equal counts go to the pair with the
+    smaller union of both track sets, then to the smaller rec and true index.
+    A rec or true vertex that loses keeps competing for its next candidate.
+
+    Args:
+        rec_tracks: list of track-index sets of the reconstructed vertices
+        true_tracks: list of track-index sets of the true vertices
+        min_shared_tracks: smallest shared-track count that forms a candidate
+    """
+    rec_vertices = []
+    for rec_id, rec in enumerate(rec_tracks):
+        if not rec:
+            continue
+        distances = {}
+        for true_id, true in enumerate(true_tracks):
+            shared = len(rec & true)
+            if shared and shared >= min_shared_tracks:
+                distances[true_id] = (-shared, len(rec) + len(true) - shared)
+        rec_vertices.append(
+            {"rec_vertex_id": rec_id, "matched_true_distances": distances}
+        )
+    return claim_vertex_matches(rec_vertices)
 
 
 def find_best_match(

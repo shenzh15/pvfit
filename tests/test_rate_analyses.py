@@ -18,6 +18,7 @@ from pvfit.analysis.events import list_event_ids, read_events
 from pvfit.analysis.run_analysis import run_analysis
 from pvfit.analysis.utils import (
     claim_vertex_matches,
+    claim_vertices_by_overlap,
     match_vertices_elliptical_zt,
     match_vertices_resolution_zt,
 )
@@ -35,6 +36,8 @@ def _rate(name, path, bins, *thresholds):
         keys = ("recall_threshold",)
     elif name == "split_rate":
         keys = ("purity_threshold",)
+    elif name == "claim_track":
+        keys = ("claim_min_shared_tracks",)
     else:
         keys = ("recall_threshold", "purity_threshold")
     settings = AnalysisConfig(
@@ -54,6 +57,7 @@ merge_track = partial(_rate, "merge_rate")
 split_track = partial(_rate, "split_rate")
 merge_geo = partial(_rate, "merge_rate_geo")
 split_geo = partial(_rate, "split_rate_geo")
+claim_track = partial(_rate, "claim_track")
 
 
 def write_events(path, events):
@@ -275,6 +279,131 @@ class TrackBasedRateTests(unittest.TestCase):
         # true0 of event 1 has two pure pieces D and E
         self.assertEqual(counts(results["track", "true"]), {LOW: (0, 2), HIGH: (1, 2)})
         self.assertEqual(counts(results["track", "rec"]), {LOW: (2, 4), HIGH: (0, 1)})
+
+
+class ClaimTrackTests(unittest.TestCase):
+    """One-to-one claims by shared tracks, without recall or purity thresholds."""
+
+    def claim(self, events, bins=BINS, minimum=3):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "claim.h5"
+            write_events(path, events)
+            efficiency, fake = claim_track(path, bins, minimum)
+        self.assertEqual((efficiency.matching, fake.matching), ("claim", "claim"))
+        return efficiency, fake
+
+    def test_track_fixture(self):
+        # The TrackBasedRateTests events. A claims true0. B shares 6 tracks
+        # with true1 and with true2, an equal union too: the smaller true id
+        # wins, so the merged true2 is lost. C shares nothing. The halves D and
+        # E tie for true0 of event 1; D wins and the split copy E is fake.
+        efficiency, fake = self.claim(
+            [
+                (
+                    [
+                        {"tracks": range(0, 10)},
+                        {"tracks": range(10, 16)},
+                        {"tracks": range(16, 22)},
+                    ],
+                    [
+                        {"tracks": range(0, 8)},
+                        {"tracks": range(10, 22)},
+                        {"tracks": range(22, 26)},
+                    ],
+                ),
+                (
+                    [{"tracks": range(0, 10)}],
+                    [{"tracks": range(0, 5)}, {"tracks": range(5, 10)}],
+                ),
+            ]
+        )
+        self.assertEqual(counts(efficiency), {LOW: (1, 2), HIGH: (2, 2)})
+        self.assertEqual(counts(fake), {LOW: (2, 4), HIGH: (0, 1)})
+        self.assertEqual(efficiency.reconstructed_counts, {LOW: 4, HIGH: 1})
+        self.assertEqual(efficiency.parameters, {"claim_min_shared_tracks": 3})
+
+    def test_loser_claims_its_next_candidate_in_any_order(self):
+        # R1 shares 6 with X and 8 with Y; R2 shares 5 with X and 7 with Y.
+        # R1 wins Y, so R2 claims X instead of becoming fake.
+        true = [{"tracks": range(0, 12)}, {"tracks": range(20, 35)}]
+        rec = [
+            {"tracks": [*range(0, 6), *range(20, 28)]},
+            {"tracks": [*range(6, 11), *range(28, 35)]},
+        ]
+        bins = [(1, 100)]
+        for ordered_true in permutations(true):
+            for ordered_rec in permutations(rec):
+                efficiency, fake = self.claim([(ordered_true, ordered_rec)], bins)
+                self.assertEqual(counts(efficiency), {(1, 100): (2, 2)})
+                self.assertEqual(counts(fake), {(1, 100): (0, 2)})
+
+    def test_shared_track_floor(self):
+        events = [([{"tracks": range(10)}], [{"tracks": [0, 1, 20, 21, 22]}])]
+        for minimum, claimed in ((1, 1), (2, 1), (3, 0)):
+            efficiency, fake = self.claim(events, [(1, 100)], minimum)
+            self.assertEqual(counts(efficiency), {(1, 100): (claimed, 1)})
+            self.assertEqual(counts(fake), {(1, 100): (1 - claimed, 1)})
+
+    def test_equal_shared_counts_prefer_the_smaller_union(self):
+        # Both recs share 5 tracks with the truth; the pure half has the smaller
+        # union and wins whatever the rec order, so the contaminated one is fake.
+        true = [{"tracks": range(10)}]
+        pure, mixed = {"tracks": range(5)}, {"tracks": [*range(5, 10), *range(50, 60)]}
+        for ordered_rec in ([pure, mixed], [mixed, pure]):
+            claims = claim_vertices_by_overlap(
+                [set(r["tracks"]) for r in ordered_rec], [set(true[0]["tracks"])], 3
+            )
+            self.assertEqual(claims, {ordered_rec.index(pure): 0})
+
+    def test_merge_costs_efficiency_without_any_threshold(self):
+        # True A has 100 tracks, B has 10; "other" tracks belong to no truth.
+        true = [{"tracks": range(100)}, {"tracks": range(100, 110)}]
+        before = [
+            {"tracks": range(80)},
+            {"tracks": [*range(100, 106), *range(200, 204)]},
+            {"tracks": [*range(106, 110), *range(204, 208)]},
+        ]
+        after = [{"tracks": [*range(80), *range(100, 110), *range(200, 208)]}]
+        bins = [(1, 1000)]
+        efficiency, fake = self.claim([(true, before)], bins)
+        self.assertEqual(counts(efficiency), {(1, 1000): (2, 2)})
+        self.assertEqual(counts(fake), {(1, 1000): (1, 3)})
+        efficiency, fake = self.claim([(true, after)], bins)
+        self.assertEqual(counts(efficiency), {(1, 1000): (1, 2)})
+        self.assertEqual(counts(fake), {(1, 1000): (0, 1)})
+
+    def test_claims_match_sorted_greedy_on_random_events(self):
+        rng = np.random.default_rng(7)
+        for _ in range(300):
+            true = [
+                set(rng.choice(60, rng.integers(0, 15), replace=False).tolist())
+                for _ in range(rng.integers(0, 6))
+            ]
+            rec = [
+                set(rng.choice(60, rng.integers(0, 15), replace=False).tolist())
+                for _ in range(rng.integers(0, 6))
+            ]
+            minimum = int(rng.integers(1, 4))
+            pairs = sorted(
+                (-len(r & t), len(r | t), i, j)
+                for i, r in enumerate(rec)
+                for j, t in enumerate(true)
+                if r and len(r & t) >= minimum
+            )
+            expected, used = {}, set()
+            for _, _, i, j in pairs:
+                if i not in expected and j not in used:
+                    expected[i] = j
+                    used.add(j)
+            self.assertEqual(claim_vertices_by_overlap(rec, true, minimum), expected)
+
+    def test_setting_validation(self):
+        for value in (0, -1, 2.5, True):
+            with self.assertRaises(ValueError):
+                AnalysisConfig(claim_min_shared_tracks=value)
+        AnalysisConfig(
+            analyses=("claim_track",), rate_plot_ymax={"fake_rate_claim_rec": 0.02}
+        )
 
 
 class GeometricMatchingTests(unittest.TestCase):

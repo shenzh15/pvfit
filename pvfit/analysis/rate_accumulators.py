@@ -11,6 +11,7 @@ from .accumulator_base import Accumulator
 from .binned_rate import BinnedCounts, RateResult, find_bin
 from .utils import (
     claim_vertex_matches,
+    claim_vertices_by_overlap,
     find_best_match,
     match_vertices_elliptical_zt,
     match_vertices_resolution_zt,
@@ -319,6 +320,60 @@ class FakeGeo(_RateAccumulator):
                 parameters={"nsigma": s.nsigma},
                 label=f"Resolution matching ({s.nsigma}σ)",
                 matching="reso",
+            ),
+        ]
+
+
+class ClaimTrack(_RateAccumulator):
+    """Efficiency and fake rate from one-to-one claims by shared tracks.
+
+    Reconstructed and true vertices claim each other through
+    :func:`claim_vertices_by_overlap`, without recall or purity thresholds. A
+    claimed true vertex is efficient; a nonempty reconstructed vertex without a
+    claim is fake. One rec claims at most one true vertex, so a merge costs
+    efficiency, and every split copy beyond the claiming one counts as fake.
+    """
+
+    name = "claim_track"
+    counters = ("efficiency", "fake")
+    populations = ("reconstructed_counts",)
+
+    def update_event(self, event, store):
+        claims = claim_vertices_by_overlap(
+            event.rec_tracks, event.true_tracks, self.settings.claim_min_shared_tracks
+        )
+        claimed_true_ids = set(claims.values())
+        for rec_id, rec_tracks in enumerate(event.rec_tracks):
+            if not rec_tracks:
+                continue
+            self.fake.add(len(rec_tracks), rec_id not in claims)
+            bin_ = find_bin(self.bins, len(rec_tracks))
+            if bin_ is not None:
+                self.reconstructed_counts[bin_] += 1
+        for true_id, tracks in enumerate(event.true_tracks):
+            self.efficiency.add(len(tracks), true_id in claimed_true_ids)
+
+    def finalize(self, partial, reader):
+        minimum = self.settings.claim_min_shared_tracks
+        parameters = {"claim_min_shared_tracks": minimum}
+        label = f"One-to-one claim (shared tracks >= {minimum})"
+        return [
+            RateResult(
+                metric="efficiency",
+                binned_by="true",
+                counts=self._counts(partial, "efficiency"),
+                parameters=parameters,
+                label=label,
+                matching="claim",
+                reconstructed_counts=self._population(partial, "reconstructed_counts"),
+            ),
+            RateResult(
+                metric="fake_rate",
+                binned_by="rec",
+                counts=self._counts(partial, "fake"),
+                parameters=dict(parameters),
+                label=label,
+                matching="claim",
             ),
         ]
 

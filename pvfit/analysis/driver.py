@@ -42,6 +42,7 @@ RATE_ORDER = (
     "efficiency_geo",
     "fake_rate_track",
     "fake_rate_geo",
+    "claim_track",
     "merge_rate",
     "split_rate",
     "merge_rate_geo",

@@ -23,6 +23,7 @@ ANALYSIS_NAMES = (
     "efficiency_geo",
     "fake_rate_track",
     "fake_rate_geo",
+    "claim_track",
     "merge_rate",
     "split_rate",
     "merge_rate_geo",
@@ -337,6 +338,8 @@ class AnalysisConfig:
     # reconstructed-to-true vertex matching
     recall_threshold: float = 0.7
     purity_threshold: float = 0.7
+    # one-to-one claims by shared tracks (claim_track): smallest shared count
+    claim_min_shared_tracks: int = 3
     m_r: float = 0.8
     nsigma: float = 5.0
     z_scale: float = 1.5
@@ -417,6 +420,13 @@ class AnalysisConfig:
         )
         if self.track_pull_chi2 is not None:
             _check_positive(self, ("track_pull_chi2",), "analysis")
+        if (
+            not _is_int(self.claim_min_shared_tracks)
+            or self.claim_min_shared_tracks < 1
+        ):
+            raise ValueError(
+                "analysis.claim_min_shared_tracks must be a positive integer"
+            )
         _check_bools(self, ("draw_fixed_ellipses", "draw_fitted_ellipses"), "analysis")
         for name in (
             "plot_min_ntracks",
@@ -438,7 +448,7 @@ class AnalysisConfig:
             )
             for matching in ("track", "geo", "reso")
             for binned_by in binnings
-        }
+        } | {"fake_rate_claim_rec"}
         _reject_unknown(self.rate_plot_ymax, "analysis.rate_plot_ymax", rate_plot_keys)
         for key, value in self.rate_plot_ymax.items():
             if not _is_number(value) or value <= 0:

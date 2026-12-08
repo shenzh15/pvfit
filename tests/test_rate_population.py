@@ -173,7 +173,8 @@ class OverallOutputTests(unittest.TestCase):
                 for label, config in variants.items():
                     run_analysis(str(hdf5), str(root / label), config)
             files = sorted((root / "serial").glob("*.csv"))
-            self.assertEqual(len(files), 37)
+            # 37 track and geometric tables plus the claim efficiency and fake tables
+            self.assertEqual(len(files), 41)
             for path in files:
                 self.assertEqual(
                     path.read_bytes(),
@@ -212,6 +213,21 @@ class OverallOutputTests(unittest.TestCase):
                 self.assertEqual(int(row["numerator"]), numerator)
                 self.assertEqual(int(row["denominator"]), denominator)
                 self.assertEqual(float(row["rate"]), numerator / denominator)
+            # Claims (>= 3 shared tracks): event 0 claims all three truths and
+            # leaves the 2- and 204-track recs; the halves of event 1 tie and the
+            # second is fake with the 3-track rec; event 2's merged rec claims one
+            # of its two truths; event 3's two recs are fake: 5/8 and 6/11.
+            for prefix, side, numerator, denominator in (
+                ("efficiency", "true", 5, 8),
+                ("fake_rate", "rec", 6, 11),
+            ):
+                row = read_csv(
+                    root
+                    / "serial"
+                    / f"{prefix}_overall_{side}_binned_population_claim_based.csv"
+                )[0]
+                self.assertEqual(int(row["numerator"]), numerator)
+                self.assertEqual(int(row["denominator"]), denominator)
             # Existing in-range fake bins still exclude the 2/3-member recs.
             path = root / "serial" / "fake_rate_rec_binned_population_track_based.csv"
             binned = read_csv(path)

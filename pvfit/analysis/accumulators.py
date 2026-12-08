@@ -8,6 +8,7 @@ accumulations over events (the event display) run in the main process.
 
 from .accumulator_base import Accumulator
 from .rate_accumulators import (
+    ClaimTrack,
     EfficiencyGeo,
     EfficiencyTrack,
     FakeGeo,
@@ -31,6 +32,7 @@ REGISTRY = {
         SplitTrack,
         MergeGeo,
         SplitGeo,
+        ClaimTrack,
         VertexTrackCounts,
         Resolution,
         VertexPull,
@@ -43,6 +45,7 @@ MAIN_PROCESS_ONLY = frozenset({"plot_histogram"})
 
 __all__ = [
     "Accumulator",
+    "ClaimTrack",
     "EfficiencyGeo",
     "EfficiencyTrack",
     "FakeGeo",
