@@ -118,8 +118,10 @@ def prepare_submission(config_path, overrides, *, submit=False):
     if overrides.get("export_only"):
         raise ValueError("--export-only cannot be combined with Condor submission")
     settings = load_optimization_settings(config_path, overrides)
-    if settings["backend"] != "allen":
-        raise ValueError("Condor GPU submission requires backend: allen")
+    if settings["backend"] not in {"allen", "allen_spatial"}:
+        raise ValueError(
+            "Condor GPU submission requires backend: allen or allen_spatial"
+        )
     backend = get_backend(settings["backend"])
     resources = condor_settings(load_config(config_path))
     root = Path.cwd()

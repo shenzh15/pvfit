@@ -1,12 +1,14 @@
 """Reconstruction programs the optimizer can drive; see :mod:`.base`."""
 
 from .allen import AllenBackend
+from .allen_spatial import AllenSpatialBackend
 from .base import Backend, run_logged
 from .pvfit import PVFitBackend
 
 BACKENDS = {
     PVFitBackend.name: PVFitBackend,
     AllenBackend.name: AllenBackend,
+    AllenSpatialBackend.name: AllenSpatialBackend,
 }
 
 

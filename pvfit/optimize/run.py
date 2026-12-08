@@ -137,7 +137,7 @@ def _run_study(settings, overrides):
         objective_mode=settings["objective"],
         **settings["constraints"],
     )
-    if backend.name == "allen":
+    if backend.name in {"allen", "allen_spatial"}:
         # Allen already requires n_jobs=1. Persist its sampler and in-flight
         # trial, and budget successful evaluations rather than failed attempts.
         runner = CheckpointRunner(

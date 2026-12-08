@@ -1,0 +1,19 @@
+# Independent spatial-only PV reconstruction; this is a runtime template, not a
+# search campaign. Generate upgrade2_tv_spatialpv_tracking.json in this stack.
+paths:
+  input_mdf: ${PVFIT_INPUT_MDF}
+  allen_run: ${SPATIAL_STACK_ROOT}/Allen/run
+  entrypoint: ${SPATIAL_STACK_ROOT}/Allen/Dumpers/BinaryDumpers/options/allen.py
+  sequence: ${PVFIT_SPATIAL_SEQUENCE}
+  runtime_files:
+    - ${SPATIAL_STACK_ROOT}/Allen/InstallArea/*/lib/*.so
+runtime:
+  n_events: 10000
+  events_per_slice: 100
+  device: '0'
+  timeout_seconds: 1800
+  tags: dd4hep:run5/branch-baseline,run5-ideal
+  params: ${PARAMFILESROOT}
+  detector_list: ['/world', TV]
+  memory_mb: 1000
+  host_memory_mb: 512
