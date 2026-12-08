@@ -10,6 +10,7 @@ from pathlib import Path
 import awkward as ak
 import h5py
 import numpy as np
+import pandas as pd
 import uproot
 
 from pvfit.allen import (
@@ -19,7 +20,7 @@ from pvfit.allen import (
 )
 from pvfit.cli import main
 from pvfit.config_loader import AnalysisConfig
-from pvfit.convert_allen import convert_allen_root
+from pvfit.convert_allen import _check_axes_against_dump, convert_allen_root
 from pvfit.reconstruction_parameters import read_parameters
 
 Z_MIN, DZ, NZ = -200.0, 0.5, 800
@@ -342,6 +343,50 @@ class ConvertAllenTests(unittest.TestCase):
         (self.root / "allen_configuration.json").write_text(json.dumps(CONFIG))
         with self.assertRaisesRegex(ValueError, "contradicts the Allen configuration"):
             self.convert(n_bins_z=400)
+
+    def test_configured_histogram_accepts_non_decimal_bin_widths(self):
+        for count in (64, 90, 120):
+            for indices in ([0, count // 2, count - 1], [count // 2] * 3):
+                with self.subTest(count=count, indices=indices):
+                    axes = {
+                        "z": {"min": -200.0, "max": 200.0, "n_bins": 400, "width": 1.0},
+                        "t": {
+                            "min": -0.8,
+                            "max": 0.8,
+                            "n_bins": count,
+                            "width": 1.6 / count,
+                        },
+                    }
+                    zidx = np.array([0, 200, 399], dtype=np.int32)
+                    tidx = np.asarray(indices, dtype=np.int32)
+                    rows = pd.DataFrame(
+                        {
+                            "iz": zidx,
+                            "it": tidx,
+                            "z_bin": np.float32(-200)
+                            + (zidx.astype(np.float32) + np.float32(0.5)),
+                            "t_bin": np.float32(-0.8)
+                            + (tidx.astype(np.float32) + np.float32(0.5))
+                            * np.float32(1.6 / count),
+                        }
+                    )
+                    _check_axes_against_dump(axes, rows)
+                    # A real displacement or malformed row must still fail.
+                    for invalid in (
+                        np.nan,
+                        np.inf,
+                        float(rows.loc[0, "t_bin"]) + 0.01 * axes["t"]["width"],
+                    ):
+                        bad = rows.copy()
+                        bad.loc[0, "t_bin"] = invalid
+                        with self.assertRaisesRegex(
+                            ValueError, "does not match the dumped histogram"
+                        ):
+                            _check_axes_against_dump(axes, bad)
+                    bad = rows.copy()
+                    bad.loc[0, "it"] = count
+                    with self.assertRaisesRegex(ValueError, "outside the configured"):
+                        _check_axes_against_dump(axes, bad)
 
     def test_track_input_for_pvfit_fit(self):
         parameters, attributes = load_track_input(

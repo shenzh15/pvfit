@@ -136,18 +136,30 @@ def _configured_axes(parameters):
 
 
 def _check_axes_against_dump(axes, histogram):
-    """The configured binning must reproduce the bin centres Allen dumped."""
-    inferred = _histogram_axes(histogram, {a: axes[a]["n_bins"] for a in AXES})
-    for axis in AXES:
+    """Check the observed centres directly against the configured bin grid.
+
+    Do not infer and round the width first: non-terminating decimal widths,
+    such as 1.6 / 120 ns, can otherwise fail their own consistency check.
+    The tolerance is 0.1% of one bin, allowing float32 centre roundoff while
+    still rejecting displaced grids. The configuration remains authoritative.
+    """
+    for axis, index, centre in (("z", "iz", "z_bin"), ("t", "it", "t_bin")):
+        count = axes[axis]["n_bins"]
         width = axes[axis]["width"]
-        if (
-            abs(inferred[axis]["width"] - width) > 1e-5 * width
-            or abs(inferred[axis]["min"] - axes[axis]["min"]) > 1e-3 * width
-        ):
+        idx = histogram[index].to_numpy().astype(np.int64)
+        pos = histogram[centre].to_numpy().astype(np.float64)
+        if len(idx) == 0:
+            raise ValueError("Histogram tree is empty; cannot check the binning")
+        if idx.min() < 0 or idx.max() >= count:
+            raise ValueError(
+                f"Histogram {index} runs from {idx.min()} to {idx.max()}, outside the "
+                f"configured {count} {axis} bins"
+            )
+        expected = axes[axis]["min"] + (idx + 0.5) * width
+        if not np.isfinite(pos).all() or np.any(np.abs(pos - expected) > 1e-3 * width):
             raise ValueError(
                 f"The configured {axis} binning ({axes[axis]['min']} + i * {width}) "
-                f"does not match the dumped histogram bin centres "
-                f"({inferred[axis]['min']} + i * {inferred[axis]['width']})"
+                f"does not match the dumped histogram bin centres"
             )
 
 
