@@ -173,8 +173,11 @@ class OverallOutputTests(unittest.TestCase):
                 for label, config in variants.items():
                     run_analysis(str(hdf5), str(root / label), config)
             files = sorted((root / "serial").glob("*.csv"))
-            # 37 track and geometric tables plus the claim efficiency and fake tables
-            self.assertEqual(len(files), 41)
+            # 37 track and geometric tables, the claim efficiency and fake
+            # tables, and the merge-pair diagnostic
+            self.assertEqual(len(files), 42)
+            pairs = root / "serial" / "merge_distance_population_track_based.csv"
+            self.assertEqual(len(read_csv(pairs)), 1)
             for path in files:
                 self.assertEqual(
                     path.read_bytes(),
