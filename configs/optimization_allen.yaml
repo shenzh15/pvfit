@@ -1,31 +1,38 @@
 # Study settings and search ranges; reconstruction/evaluation have their own files.
 study:
-  name: allen_nsga2_v1
+  name: allen_eff_fake_split_merge_10k
   output_dir: output/optuna  # relative to the working directory
-  n_trials: 200
+  n_trials: 750  # successful trials; interrupted/failed attempts do not spend this budget
+  max_consecutive_failures: 3  # stop and inspect persistent errors; resume keeps remaining budget
   n_jobs: 1
   population_size: 50
   sampler_seed: 42
 
+# Fixed caps per true PV: split <= 0.5%, merge <= 2.5%.
+constraints:
+  max_split_rate_true: 0.005
+  max_merge_rate_true: 0.025
+
 execution:
-  backend: allen  # runs Allen on MDF inputs, then converts and evaluates its ROOT dump
+  backend: allen  # runs Allen on MDF inputs, scores its final ROOT vertices directly
   # Config references are relative to THIS YAML file.
   reconstruction_config: allen.yaml
-  analysis_config: analysis.yaml  # shared cuts; the backend labels outputs as Allen
-  all_input_files: false  # false: use only the first matching file
+  analysis_config: analysis.yaml  # shared matching thresholds
+  metric_workers: 4  # processes counting a trial's objective rates; match condor.request_cpus
+  all_input_files: true  # sorted MDF list; runtime.n_events limits each trial
 
-# Runtime Allen properties, mapped using the same nine PV parameter names.
-# A subset is allowed; omitted parameters retain their values in the sequence JSON.
+# Seven variable PV parameters plus one explicitly fixed merge threshold.
+# low == high pins a property in every trial, overriding the baseline JSON.
+# Omitted parameters retain their sequence values; assignment has no chi2 gate.
 # min_tracks_in_seed is UNscaled: the Allen peak kernel applies bin-area scaling.
 search_space:
-  min_tracks_in_seed: {type: float, low: 1.0, high: 3.0}
+  min_tracks_in_seed: {type: float, low: 1.0, high: 4.0, step: 0.1}
   smear_window_nbins: {type: int, low: 1, high: 4}
   n_bins_z: {type: int, low: 400, high: 1200, step: 40}
-  n_bins_t: {type: int, low: 42, high: 140, step: 7}
-  max_track_seed_chi2: {type: float, low: 4.0, high: 15.0, step: 0.5}
-  max_chi2_tukey: {type: float, low: 4.0, high: 15.0, step: 0.5}
-  min_chi2_dist_merge: {type: float, low: 9.0, high: 64.0, step: 1.0}
-  max_track_beamline_chi2_xy: {type: float, low: 5.0, high: 20.0, step: 1.0}
+  n_bins_t: {type: int, low: 32, high: 128, step: 8}  # includes baseline 64
+  max_chi2_tukey: {type: float, low: 4.0, high: 30.0, step: 0.5}
+  min_chi2_dist_merge: {type: float, low: 25.0, high: 25.0}  # fixed, not searched
+  max_track_beamline_chi2_xy: {type: float, low: 5.0, high: 30.0, step: 1.0}
   max_track_z0_err: {type: float, low: 0.5, high: 3.0, step: 0.25}
 
 # Used by --submit-condor / --prepare-condor: ONE job runs all n_trials.
@@ -36,5 +43,5 @@ condor:
   request_disk_mb: 12288
   gpu_model: L40S
   use_os: el9
-  job_category: medium  # required by the Nikhef scheduler
-  max_runtime_seconds: 21600  # whole job; exceeding it holds/releases the GPU
+  job_category: long  # multi-day search; Nikhef long category allows up to 96 h
+  max_runtime_seconds: 345600  # 96-hour job limit, not a runtime estimate; pool limits also apply

@@ -119,8 +119,8 @@ def prepare_submission(config_path, overrides, *, submit=False):
         raise ValueError("--export-only cannot be combined with Condor submission")
     settings = load_optimization_settings(config_path, overrides)
     if settings["backend"] != "allen":
-        raise ValueError("Condor GPU submission currently requires backend: allen")
-    backend = get_backend("allen")
+        raise ValueError("Condor GPU submission requires backend: allen")
+    backend = get_backend(settings["backend"])
     resources = condor_settings(load_config(config_path))
     root = Path.cwd()
     base_cfg = copy.deepcopy(load_config(settings["reconstruction_config"]))
@@ -152,6 +152,11 @@ def prepare_submission(config_path, overrides, *, submit=False):
     config = {
         "study": {
             "name": settings["study_name"],
+            **(
+                {"objective": settings["objective"]}
+                if settings["objective"] != "efficiency_fake"
+                else {}
+            ),
             "output_dir": str(settings["output_dir"]),
             **{
                 key: settings[key]
@@ -159,12 +164,14 @@ def prepare_submission(config_path, overrides, *, submit=False):
             },
         },
         "execution": {
-            "backend": "allen",
+            "backend": settings["backend"],
             "reconstruction_config": "allen.yaml",
             "analysis_config": "analysis.yaml",
             "all_input_files": settings["all_input_files"],
+            "metric_workers": settings["metric_workers"],
         },
         "search_space": settings["search_space"],
+        "constraints": settings["constraints"],
     }
     snapshot = folder / "optimization.yaml"
     snapshot.write_text(yaml.safe_dump(config, sort_keys=False))

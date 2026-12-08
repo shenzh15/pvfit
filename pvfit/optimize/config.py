@@ -8,6 +8,12 @@ from pathlib import Path
 from ..config_loader import load_config
 from ..provenance import implementation_fingerprint as implementation_fingerprint
 from .backends import get_backend
+from .constants import (
+    CLAIM_OBJECTIVE_MODE,
+    DEFAULT_MAX_SPLIT_RATE_TRUE,
+    TWO_OBJECTIVE_MODES,
+)
+from .constraints import rate_value
 
 # What a study's recorded configuration must contain before trials are reused.
 FINGERPRINT_KEYS = ("inputs", "implementation")
@@ -71,6 +77,11 @@ def load_optimization_settings(config_path, overrides=None):
         if not isinstance(config.get(name), dict):
             raise ValueError(f"Optimization configuration requires a '{name}' mapping")
     study, execution = config["study"], config["execution"]
+    objective = study.get("objective", "efficiency_fake")
+    if objective not in TWO_OBJECTIVE_MODES:
+        raise ValueError(
+            "study.objective must be efficiency_fake or claim_efficiency_fake"
+        )
     settings = {
         name: study[name]
         for name in (
@@ -81,19 +92,45 @@ def load_optimization_settings(config_path, overrides=None):
             "sampler_seed",
         )
     }
+    settings["objective"] = objective
+    settings["max_consecutive_failures"] = study.get("max_consecutive_failures", 3)
     settings["study_name"] = study["name"]
     settings["trial_workers"] = execution.get("trial_workers", 1)
+    settings["metric_workers"] = execution.get("metric_workers", 1)
     settings["all_input_files"] = execution["all_input_files"]
     settings["backend"] = execution.get("backend", "pvfit")
+    constraints = config.get("constraints", {})
+    if not isinstance(constraints, dict) or set(constraints) - {
+        "max_split_rate_true",
+        "max_merge_rate_true",
+    }:
+        raise ValueError(
+            "constraints accepts only max_split_rate_true and max_merge_rate_true"
+        )
+    settings["constraints"] = {
+        "max_split_rate_true": rate_value(
+            constraints.get("max_split_rate_true", DEFAULT_MAX_SPLIT_RATE_TRUE),
+            "constraints.max_split_rate_true",
+        )
+    }
+    if "max_merge_rate_true" in constraints:
+        settings["constraints"]["max_merge_rate_true"] = rate_value(
+            constraints["max_merge_rate_true"], "constraints.max_merge_rate_true"
+        )
+    if objective == CLAIM_OBJECTIVE_MODE and "max_split_rate_true" not in constraints:
+        # Claims already count split copies as fake: both caps are opt-in here.
+        del settings["constraints"]["max_split_rate_true"]
     for name, value in (overrides or {}).items():
         if name in settings and value is not None:
             settings[name] = value
     for name, minimum in (
         ("n_trials", 0 if (overrides or {}).get("export_only") else 1),
         ("n_jobs", 1),
+        ("max_consecutive_failures", 1),
         ("population_size", 2),
         ("sampler_seed", 0),
         ("trial_workers", 1),
+        ("metric_workers", 1),
     ):
         value = settings[name]
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:

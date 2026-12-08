@@ -4,7 +4,10 @@ from .allen import AllenBackend
 from .base import Backend, run_logged
 from .pvfit import PVFitBackend
 
-BACKENDS = {PVFitBackend.name: PVFitBackend, AllenBackend.name: AllenBackend}
+BACKENDS = {
+    PVFitBackend.name: PVFitBackend,
+    AllenBackend.name: AllenBackend,
+}
 
 
 def get_backend(name):

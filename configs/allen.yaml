@@ -12,7 +12,8 @@ paths:
     - ${ALLEN_ROOT}/InstallArea/*/lib/libAllen*.so
 
 runtime:
-  n_events: 1000
+  n_events: 10000  # same first 10000 events from the sorted MDF list in every trial
+  # The selected files must contain at least n_events events.
   events_per_slice: 200
   device: "0"
   timeout_seconds: 1800

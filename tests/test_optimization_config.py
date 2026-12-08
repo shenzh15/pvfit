@@ -2,6 +2,7 @@
 
 import copy
 import csv
+import json
 import subprocess
 import tempfile
 import unittest
@@ -18,8 +19,9 @@ from pvfit.optimize.config import (
     input_fingerprint,
     load_optimization_settings,
 )
-from pvfit.optimize.constants import AUDIT_SPECS, OBJECTIVE_SPECS, REQUIRED_ANALYSES
+from pvfit.optimize.constants import AUDIT_COLUMNS, OBJECTIVE_COLUMNS
 from pvfit.optimize.export import export_results
+from pvfit.optimize.metrics import RATES
 from pvfit.optimize.trial import make_objective
 
 
@@ -81,6 +83,7 @@ class OptimizationConfigTests(unittest.TestCase):
         original = copy.deepcopy(self.config)
         for section, key, value in (
             ("study", "n_jobs", 0),
+            ("study", "max_consecutive_failures", 0),
             ("execution", "trial_workers", True),
             ("execution", "all_input_files", "false"),
             ("search_space", "n_bins_z", {"type": "int", "low": 1.5, "high": 10}),
@@ -100,43 +103,36 @@ class OptimizationConfigTests(unittest.TestCase):
         self.config["search_space"]["max_chi2_tukey"].update(low=6.5, high=6.5)
         self.save()
         settings = load_optimization_settings(self.path)
-        study = optuna.create_study(
-            directions=["maximize", "minimize", "minimize", "minimize"]
-        )
+        study = optuna.create_study(directions=["maximize", "minimize"])
         trial = study.ask()
         trial_dir = self.root / "study" / "trial_0"
 
         def execute(command, **kwargs):
-            stage = command[command.index("pvfit") + 1]
-            config_path = Path(command[command.index("--config") + 1])
-            if stage == "fit":
-                self.assertEqual(config_path, trial_dir / "reconstruction.yaml")
-                reco = yaml.safe_load(config_path.read_text())
-                self.assertEqual(reco["algorithm"]["max_chi2_tukey"], 6.5)
-                self.assertNotIn("purity_threshold", reco["algorithm"])
-                self.assertNotIn("analyses", reco["workflow"])
-                self.assertEqual(reco["paths"]["output_dir"], str(trial_dir))
-                return subprocess.CompletedProcess(command, 0)
-            self.assertEqual(stage, "analyze")
-            self.assertEqual(config_path, trial_dir / "analysis.yaml")
-            self.assertEqual(
-                Path(command[command.index("--input") + 1]),
-                trial_dir / self.reconstruction["paths"]["hdf5_file"],
-            )
-            analysis = yaml.safe_load(config_path.read_text())
-            self.assertEqual(analysis["analysis"]["purity_threshold"], 0.95)
-            self.assertEqual(analysis["analysis"]["analyses"], REQUIRED_ANALYSES)
-            output = Path(command[command.index("--output") + 1])
-            self.assertEqual(output, trial_dir / "analysis")
-            output.mkdir()
-            for filename, column, _ in OBJECTIVE_SPECS + AUDIT_SPECS:
-                filename = filename.replace(
-                    "pvfit_track_based", "external_reco_track_based"
+            if "pvfit.optimize.metrics" in command:
+                self.assertEqual(
+                    Path(command[command.index("--input") + 1]),
+                    trial_dir / self.reconstruction["paths"]["hdf5_file"],
                 )
-                with (output / filename).open("w") as handle:
-                    writer = csv.writer(handle)
-                    writer.writerow([column])
-                    writer.writerow([0.5])
+                self.assertEqual(
+                    command[command.index("--purity-threshold") + 1], "0.95"
+                )
+                self.assertEqual(
+                    command[command.index("--recall-threshold") + 1],
+                    str(self.analysis["analysis"]["recall_threshold"]),
+                )
+                self.assertEqual(command[command.index("--workers") + 1], "3")
+                output = Path(command[command.index("--output") + 1])
+                self.assertEqual(output, trial_dir / "objectives.json")
+                output.write_text(json.dumps({"rates": dict.fromkeys(RATES, 0.5)}))
+                return subprocess.CompletedProcess(command, 0)
+            self.assertEqual(command[command.index("pvfit") + 1], "fit")
+            config_path = Path(command[command.index("--config") + 1])
+            self.assertEqual(config_path, trial_dir / "reconstruction.yaml")
+            reco = yaml.safe_load(config_path.read_text())
+            self.assertEqual(reco["algorithm"]["max_chi2_tukey"], 6.5)
+            self.assertNotIn("purity_threshold", reco["algorithm"])
+            self.assertNotIn("analyses", reco["workflow"])
+            self.assertEqual(reco["paths"]["output_dir"], str(trial_dir))
             return subprocess.CompletedProcess(command, 0)
 
         objective = make_objective(
@@ -148,12 +144,19 @@ class OptimizationConfigTests(unittest.TestCase):
             self.root,
             analysis_cfg=self.analysis,
             search_space=settings["search_space"],
+            metric_workers=3,
         )
         with patch(
             "pvfit.optimize.backends.base.subprocess.run", side_effect=execute
         ) as run:
-            self.assertEqual(objective(trial), (0.5, 0.5, 0.5, 0.5))
+            self.assertEqual(objective(trial), (0.5, 0.5))
         self.assertEqual(run.call_count, 2)
+        self.assertFalse((trial_dir / "analysis.yaml").exists())
+        for name in AUDIT_COLUMNS:
+            self.assertEqual(trial.user_attrs[name], 0.5)
+        self.assertEqual(
+            set(OBJECTIVE_COLUMNS) | set(AUDIT_COLUMNS) <= set(RATES), True
+        )
         self.assertAlmostEqual(
             trial.user_attrs["derived_scaled_min_tracks_in_seed"],
             trial.params["min_tracks_in_seed"]
@@ -165,12 +168,12 @@ class OptimizationConfigTests(unittest.TestCase):
         self.assertEqual(self.reconstruction["algorithm"]["max_chi2_tukey"], 12.0)
 
     def test_export_handles_trials_without_a_sampler_generation(self):
-        study = optuna.create_study(
-            directions=["maximize", "minimize", "minimize", "minimize"]
-        )
+        study = optuna.create_study(directions=["maximize", "minimize"])
         trial = study.ask()
         trial.set_user_attr("generation", None)
-        study.tell(trial, [0.8, 0.1, 0.01, 0.02])
+        trial.set_user_attr("split_rate_true_overall", 0.002)
+        trial.set_user_attr("max_split_rate_true", 0.005)
+        study.tell(trial, [0.8, 0.1])
         export_results(study, self.root)
         with (self.root / "all_trials.csv").open() as handle:
             rows = list(csv.DictReader(handle))

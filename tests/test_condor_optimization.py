@@ -16,7 +16,8 @@ from pvfit.cli import main
 from pvfit.defaults import CONFIG_NAMES, export_configs
 from pvfit.optimize.condor import prepare_submission
 from pvfit.optimize.condor_worker import run_worker
-from pvfit.optimize.run import study_lock, submission_trials_remaining
+from pvfit.optimize.metrics import RATES
+from pvfit.optimize.run import study_lock
 from pvfit.optimize.trial import backend_analysis_config
 from tests import test_allen_optimization as fixtures
 
@@ -84,6 +85,9 @@ class CondorOptimizationTests(unittest.TestCase):
         self.assertNotIn("trial_workers", config["execution"])
 
     def test_one_submit_runs_the_whole_study_and_saves_snapshots(self):
+        self.config["constraints"] = {"max_split_rate_true": 0.007}
+        self.config["execution"]["metric_workers"] = 3
+        self.path.write_text(yaml.safe_dump(self.config))
         folder, calls = self.prepare_mock(submit=True)
         self.assertEqual(len(calls), 2)
         self.assertIn("-dry-run", calls[0].args[0])
@@ -98,6 +102,8 @@ class CondorOptimizationTests(unittest.TestCase):
         self.assertIn("pvfit.optimize.condor_worker", (folder / "job.sh").read_text())
         saved = yaml.safe_load((folder / "optimization.yaml").read_text())
         self.assertEqual(saved["study"]["n_trials"], 2)
+        self.assertEqual(saved["constraints"]["max_split_rate_true"], 0.007)
+        self.assertEqual(saved["execution"]["metric_workers"], 3)
         self.assertEqual(
             yaml.safe_load((folder / "analysis.yaml").read_text()), self.analysis_cfg
         )
@@ -143,19 +149,6 @@ class CondorOptimizationTests(unittest.TestCase):
         self.assertEqual(
             json.loads((folder / "status.json").read_text())["state"], "failed"
         )
-
-    def test_restart_consumes_only_remaining_trial_budget(self):
-        study = optuna.create_study()
-        self.assertEqual(submission_trials_remaining(study, self.root, 3), 3)
-        study.tell(study.ask(), 1.0)
-        interrupted = study.ask()
-        self.assertEqual(submission_trials_remaining(study, self.root, 3), 1)
-        self.assertEqual(
-            study.trials[interrupted.number].state, optuna.trial.TrialState.FAIL
-        )
-        study.tell(study.ask(), 0.5)
-        self.assertEqual(submission_trials_remaining(study, self.root, 200), 0)
-        self.assertEqual(len(study.trials), 3)
 
     def test_concurrent_writers_are_rejected(self):
         with study_lock(self.root):
@@ -203,15 +196,73 @@ class CondorOptimizationTests(unittest.TestCase):
         self.assertTrue(
             all(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
         )
-        self.assertEqual(study.trials[0].values, [1.0, 0.0, 0.0, 0.0])
-        analysis = yaml.safe_load((study_dir / "trial_0/analysis.yaml").read_text())
-        self.assertEqual(analysis["analysis"]["method_name"], "Allen")
-        self.assertEqual(analysis["analysis"]["purity_threshold"], 0.8)
+        self.assertEqual(study.trials[0].values, [1.0, 0.0])
+        objectives = json.loads((study_dir / "trial_0/objectives.json").read_text())
+        self.assertEqual(objectives["purity_threshold"], 0.8)
+        self.assertEqual(objectives["recall_threshold"], 0.7)
+        self.assertEqual(set(objectives["rates"]), set(RATES))
+        self.assertFalse((study_dir / "trial_0/analysis.yaml").exists())
         self.assertEqual(
             json.loads((folder / "status.json").read_text())["state"], "complete"
         )
         self.assertEqual(
-            json.loads((folder / "trial_budget.json").read_text())["target_trials"], 2
+            json.loads((folder / "trial_budget.json").read_text())["target_complete"], 2
+        )
+
+    def test_worker_retries_interrupted_root_scoring_with_same_trial(self):
+        repo = Path(__file__).parents[1].resolve()
+        self.entrypoint.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(repo)!r})\n"
+            "from tests.test_convert_allen import write_allen_file\n"
+            "write_allen_file(Path(sys.argv[sys.argv.index('--monitoring-filename')+1]), [123], 2)\n"
+        )
+        folder, _ = self.prepare_mock()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        study_dir = Path(manifest["study_dir"])
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-condor-test"}):
+            with (
+                patch(
+                    "pvfit.optimize.backends.base.Backend.score",
+                    side_effect=KeyboardInterrupt("evicted"),
+                ),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run_worker(folder / "manifest.json")
+            interrupted = optuna.load_study(
+                study_name="condor_test",
+                storage=f"sqlite:///{study_dir / 'optuna_study.db'}",
+            )
+            self.assertEqual(len(interrupted.trials), 1)
+            self.assertEqual(
+                interrupted.trials[0].state, optuna.trial.TrialState.RUNNING
+            )
+            parameters = interrupted.trials[0].params
+            self.assertTrue((study_dir / "trial_0/histograms.root").is_file())
+            self.assertEqual(
+                json.loads((folder / "status.json").read_text())["state"], "interrupted"
+            )
+            run_worker(folder / "manifest.json")
+        resumed = optuna.load_study(
+            study_name="condor_test",
+            storage=f"sqlite:///{study_dir / 'optuna_study.db'}",
+        )
+        self.assertEqual(len(resumed.trials), 2)
+        self.assertTrue(
+            all(t.state == optuna.trial.TrialState.COMPLETE for t in resumed.trials)
+        )
+        self.assertEqual(resumed.trials[0].params, parameters)
+        self.assertEqual(resumed.trials[0].values, [1.0, 0.0])
+        self.assertEqual(
+            len(
+                list(
+                    (study_dir / "interrupted_trials").glob("trial_0_*/histograms.root")
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            json.loads((folder / "trial_budget.json").read_text())["remaining"], 0
         )
 
 

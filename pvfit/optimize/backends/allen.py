@@ -11,7 +11,6 @@ import hashlib
 import json
 import math
 import os
-import sys
 from pathlib import Path
 
 import yaml
@@ -37,7 +36,6 @@ PARAMETER_TYPES = {
     "smear_window_nbins": "int",
     "n_bins_z": "int",
     "n_bins_t": "int",
-    "max_track_seed_chi2": "float",
     "max_chi2_tukey": "float",
     "min_chi2_dist_merge": "float",
     "max_track_beamline_chi2_xy": "float",
@@ -137,15 +135,11 @@ def _sequence(base_cfg):
     parameters = parameters_from_configuration(configuration)
     if any(parameters[f"n_bins_{axis}"] < 3 for axis in ("z", "t")):
         raise ValueError("Allen peak finding needs at least 3 bins on each axis")
-    # The default TV sequence enables the required monitor trees. Reject an
-    # explicitly disabled tree; truth/track monitors are unconditional in this stack.
-    for algorithm in (
-        "pv_beamline_histo",
-        "pv_beamline_peak",
-        "pv_beamline_merge_vertices",
-    ):
-        if _instance(configuration, algorithm).get("enable_monitor") is not True:
-            raise ValueError(f"{algorithm}.enable_monitor must be true for evaluation")
+    # Direct scoring needs only final vertices plus unconditional truth/track
+    # monitors. Histogram and peak dumps are optional, not scoring inputs.
+    algorithm = "pv_beamline_merge_vertices"
+    if _instance(configuration, algorithm).get("enable_monitor") is not True:
+        raise ValueError(f"{algorithm}.enable_monitor must be true for evaluation")
     return configuration
 
 
@@ -154,7 +148,8 @@ def trial_sequence(base_cfg, sampled):
 
     pp_minTracks is the *unscaled* threshold. Allen's peak kernel already
     multiplies it by dz*dt/(0.5 mm * 0.025 ns). The histo and peak must agree on
-    both bin counts and widths; fitter and merge refitter share the Tukey cut.
+    both bin counts and widths. Assignment has no chi2 gate;
+    fitter and merge refitter share max_chi2_tukey.
     """
     configuration = copy.deepcopy(_sequence(base_cfg))
     for name, value in sampled.items():
@@ -172,6 +167,13 @@ def trial_sequence(base_cfg, sampled):
             raise ValueError("Allen peak finding needs at least 3 bins on each axis")
         for algorithm, prop in SOURCES[name]:
             _instance(configuration, algorithm)[prop] = value
+    # New kernels always assign without a gate and retain all assigned members.
+    # Strip obsolete properties from private copies of historical sequence JSONs.
+    for algorithm in ("pv_beamline_assign_tracks", "pv_beamline_merge_vertices"):
+        _instance(configuration, algorithm).pop("assign_all_tracks", None)
+    _instance(configuration, "pv_beamline_assign_tracks").pop(
+        "maxTrackSeedChi2XYT", None
+    )
     # Use validated physical edges, including float32 cleanup, before changing
     # widths. parameters_from_configuration would reject intermediate binning.
     histo = _instance(configuration, "pv_beamline_histo")
@@ -201,13 +203,15 @@ def _runtime_files(paths):
 
 class AllenBackend(Backend):
     name = "allen"
+    make_sequence = staticmethod(trial_sequence)
     analysis_method_name = "Allen"
+    metrics_module = "pvfit.optimize.allen_metrics"
     max_parallel_trials = 1
     max_trial_workers = 1
 
     def validate_config(self, base_cfg):
         paths, runtime = _settings(base_cfg)
-        _sequence(base_cfg)
+        self.make_sequence(base_cfg, {})
         for name in ("cuda_bin", "cuda_lib"):
             if runtime[name] is not None and not Path(runtime[name]).is_dir():
                 raise FileNotFoundError(
@@ -268,7 +272,7 @@ class AllenBackend(Backend):
         trial_dir.mkdir(parents=True, exist_ok=True)
         sequence_path = trial_dir / "allen_configuration.json"
         sequence_path.write_text(
-            json.dumps(trial_sequence(base_cfg, sampled), indent=2) + "\n"
+            json.dumps(self.make_sequence(base_cfg, sampled), indent=2) + "\n"
         )
         inputs = sorted(glob.glob(str(_path(input_root))))
         if not inputs or any(not Path(p).is_file() for p in inputs):
@@ -317,7 +321,6 @@ class AllenBackend(Backend):
             "inputs": inputs,
             "sequence": str(sequence_path),
             "root_output": str(monitoring),
-            "hdf5_output": str(trial_dir / "fit_results.h5"),
             "sampled_parameters": sampled,
             # Allen/run resets the environment. Restore only GPU visibility and
             # the requested CUDA paths before starting its Python.
@@ -340,8 +343,7 @@ class AllenBackend(Backend):
         manifest = json.loads(Path(config_path).read_text())
         trial_dir = Path(trial_dir).absolute()
         root_output = Path(manifest["root_output"])
-        hdf5_output = Path(manifest["hdf5_output"])
-        if root_output.exists() or hdf5_output.exists():
+        if root_output.exists():
             raise ValueError(
                 "Refusing to evaluate stale Allen outputs in an existing trial directory"
             )
@@ -372,24 +374,109 @@ class AllenBackend(Backend):
             raise FileNotFoundError(
                 f"Allen succeeded without its monitoring output: {root_output}"
             )
-        run_logged(
-            [
-                sys.executable,
-                "-m",
-                "pvfit",
-                "convert-allen",
-                "--input",
-                root_output,
-                "--output",
-                hdf5_output,
-                "--allen-config",
-                manifest["sequence"],
-            ],
+        return root_output
+
+    def score(
+        self,
+        data_path,
+        config_path,
+        trial_dir,
+        root,
+        thresholds,
+        workers,
+        *,
+        extra_arguments=(),
+    ):
+        output = super().score(
+            data_path,
+            config_path,
             trial_dir,
             root,
-            "pvfit convert-allen",
-            timeout=manifest["timeout_seconds"],
+            thresholds,
+            workers,
+            extra_arguments=extra_arguments,
         )
-        if not hdf5_output.is_file():
-            raise FileNotFoundError(f"Allen conversion did not produce {hdf5_output}")
-        return hdf5_output
+        manifest = json.loads(config_path.read_text())
+        args = manifest["arguments"]
+        expected = int(args[args.index("-n") + 1])
+        actual = json.loads(output.read_text())["counts"]["events"]
+        if actual != expected:
+            raise ValueError(
+                f"Allen scored {actual} events, expected {expected}; retain ROOT for diagnosis"
+            )
+        return output
+
+    def cleanup_completed(self, trial_dir, trial):
+        """Delete only this successful trial's ROOT after flushing its metrics.
+
+        The checkpoint runner calls this after the Optuna COMPLETE commit. If
+        interrupted, its commit journal retries cleanup, never reconstruction.
+        Failed/interrupted reconstructions and other ROOT files are untouched.
+        """
+        from ..checkpoint import write_json
+        from ..constants import (
+            AUDIT_COLUMNS,
+            CLAIM_OBJECTIVE_MODE,
+            OBJECTIVE_COLUMNS,
+            TWO_OBJECTIVE_MODES,
+        )
+        from ..constraints import rate_value
+
+        root_path = trial_dir / "histograms.root"
+        receipt_path = trial_dir / "root_cleanup.json"
+        if not root_path.exists() and not receipt_path.exists():
+            return  # duplicate trial, or no disposable output
+        if root_path.is_symlink():
+            raise ValueError(f"Refusing cleanup of a symlink: {root_path}")
+        retained = {}
+        for name in ("objectives.json", "metrics.json"):
+            with (trial_dir / name).open("rb") as handle:
+                retained[name] = json.load(handle)
+                os.fsync(handle.fileno())
+        metrics = retained["metrics.json"]
+        counts = retained["objectives.json"]
+        if metrics["trial_number"] != trial.number:
+            raise ValueError("Cleanup metrics belong to a different trial")
+        objective_columns = OBJECTIVE_COLUMNS
+        audit_columns = AUDIT_COLUMNS
+        if trial.user_attrs.get("objective_mode") == CLAIM_OBJECTIVE_MODE:
+            objective_columns, audit_columns = TWO_OBJECTIVE_MODES[CLAIM_OBJECTIVE_MODE]
+            integers = counts["counts"]
+            if (
+                counts["rates"]["efficiency_claim_true_overall"]
+                != integers["claimed_true"] / integers["true_vertices"]
+                or counts["rates"]["fake_rate_claim_rec_overall"]
+                != integers["unclaimed_rec"] / integers["rec_vertices"]
+            ):
+                raise ValueError("Cleanup claim rates disagree with integer counters")
+        rates = {
+            name: rate_value(counts["rates"][name], name)
+            for name in (*objective_columns, *audit_columns)
+        }
+        if any(
+            rates[name] != value or metrics["objectives"][name] != value
+            for name, value in zip(objective_columns, trial.values, strict=True)
+        ) or any(
+            metrics["audit_metrics"][name] != rates[name] for name in audit_columns
+        ):
+            raise ValueError("Cleanup metrics disagree with the completed result")
+        if receipt_path.exists():
+            receipt = json.loads(receipt_path.read_text())
+            if receipt["trial_number"] != trial.number:
+                raise ValueError("Cleanup receipt belongs to a different trial")
+        else:
+            receipt = {
+                "trial_number": trial.number,
+                "path": "histograms.root",
+                "bytes": root_path.stat().st_size,
+                "state": "pending",
+                "retained": ["objectives.json", "metrics.json"],
+            }
+            write_json(receipt_path, receipt)
+        root_path.unlink(missing_ok=True)
+        receipt["state"] = "deleted"
+        write_json(receipt_path, receipt)
+
+    def metric_settings(self, config_path):
+        manifest = json.loads(Path(config_path).read_text())
+        return ["--allen-config", manifest["sequence"]], manifest["timeout_seconds"]

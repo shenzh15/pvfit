@@ -14,7 +14,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import h5py
 import optuna
 import yaml
 
@@ -84,7 +83,6 @@ class AllenOptimizationTests(unittest.TestCase):
             "n_bins_t": 28,
             "min_tracks_in_seed": 2.0,
             "smear_window_nbins": 3,
-            "max_track_seed_chi2": 9.0,
             "max_chi2_tukey": 13.0,
             "min_chi2_dist_merge": 30.0,
             "max_track_beamline_chi2_xy": 8.0,
@@ -100,6 +98,7 @@ class AllenOptimizationTests(unittest.TestCase):
         self.assertAlmostEqual(sequence["pv_beamline_peak"]["dt"], 0.05)
         self.assertEqual(sequence["pv_beamline_merge_vertices"]["maxChi2Tukey"], 13.0)
         self.assertEqual(sequence["pv_beamline_fitter"]["maxChi2Tukey"], 13.0)
+        self.assertNotIn("maxTrackSeedChi2XYT", sequence["pv_beamline_assign_tracks"])
         self.assertEqual(sequence["sequence"], self.configuration["sequence"])
         self.assertAlmostEqual(
             self.backend.derived(sampled, self.cfg)[
@@ -109,18 +108,32 @@ class AllenOptimizationTests(unittest.TestCase):
         )
         self.assertEqual(self.sequence.read_bytes(), before)
 
+    def test_subset_search_keeps_tukey_without_an_assignment_gate(self):
+        # Importing the legacy baseline still reads its actual unequal cuts.
+        old = parameters_from_configuration(self.configuration)
+        self.assertEqual(old["max_track_seed_chi2"], 10.0)
+        self.assertEqual(old["max_chi2_tukey"], 12.0)
+        for sampled in ({}, {"n_bins_z": 400}):
+            with self.subTest(sampled=sampled):
+                p = parameters_from_configuration(trial_sequence(self.cfg, sampled))
+                self.assertEqual(p["max_track_seed_chi2"], float("inf"))
+                self.assertEqual(p["max_chi2_tukey"], 12.0)
+        self.assertEqual(json.loads(self.sequence.read_text()), self.configuration)
+
     def test_subset_search_and_invalid_parameters(self):
         self.backend.validate_search_space(
             {"max_chi2_tukey": {"type": "float", "low": 4, "high": 15}}
         )
         for space in (
             {"typo": {"type": "float", "low": 1}},
+            {"max_track_seed_chi2": {"type": "float", "low": 4}},
             {"n_bins_z": {"type": "float", "low": 400}},
             {"n_bins_t": {"type": "int", "low": 2}},
         ):
             with self.subTest(space=space), self.assertRaises(ValueError):
                 self.backend.validate_search_space(space)
         for values in (
+            {"max_track_seed_chi2": 12.0},
             {"n_bins_t": 2},
             {"max_chi2_tukey": float("nan")},
             {"smear_window_nbins": True},
@@ -139,6 +152,10 @@ class AllenOptimizationTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.backend.validate_config(cfg)
         self.configuration["pv_beamline_peak"]["enable_monitor"] = False
+        self.configuration["pv_beamline_histo"]["enable_monitor"] = False
+        self.sequence.write_text(json.dumps(self.configuration))
+        self.backend.validate_config(self.cfg)
+        self.configuration["pv_beamline_merge_vertices"]["enable_monitor"] = False
         self.sequence.write_text(json.dumps(self.configuration))
         with self.assertRaisesRegex(ValueError, "enable_monitor"):
             self.backend.validate_config(self.cfg)
@@ -155,6 +172,9 @@ class AllenOptimizationTests(unittest.TestCase):
         self.sequence.write_text(json.dumps(sequence))
         result = trial_sequence(self.cfg, {"max_chi2_tukey": 11.0})
         self.assertEqual(result["pv_beamline_fitter_test"]["maxChi2Tukey"], 11.0)
+        self.assertNotIn(
+            "maxTrackSeedChi2XYT", result["pv_beamline_assign_tracks_test"]
+        )
         sequence["pv_beamline_fitter_another"] = sequence["pv_beamline_fitter_test"]
         self.sequence.write_text(json.dumps(sequence))
         with self.assertRaisesRegex(ValueError, "2 instances"):
@@ -253,9 +273,73 @@ class AllenOptimizationTests(unittest.TestCase):
             )
         self.assertEqual((self.trial_dir / "exit_code.txt").read_text(), "timeout")
 
-    def test_external_runner_conversion_analysis_and_duplicate_reuse(self):
+    def test_incomplete_event_sample_is_rejected_before_cleanup(self):
+        config = self.backend.write_config(
+            self.cfg, {}, self.trial_dir, 1, str(self.input)
+        )
+        root_file = self.trial_dir / "histograms.root"
+        root_file.write_bytes(b"short sample")
+        metrics = self.trial_dir / "objectives.json"
+        metrics.write_text(json.dumps({"counts": {"events": 1}}))
+        with patch("pvfit.optimize.backends.base.Backend.score", return_value=metrics):
+            with self.assertRaisesRegex(ValueError, "scored 1 events, expected 2"):
+                self.backend.score(
+                    root_file, config, self.trial_dir, self.root, None, 1
+                )
+        self.assertTrue(root_file.exists())
+
+    def test_cleanup_preserves_invalid_results_and_unrelated_files(self):
+        from pvfit.optimize.constants import AUDIT_COLUMNS, OBJECTIVE_COLUMNS
+
+        self.trial_dir.mkdir()
+        root_path = self.trial_dir / "histograms.root"
+        root_path.write_bytes(b"reconstruction")
+        unrelated = self.trial_dir / "other.root"
+        unrelated.write_bytes(b"leave alone")
+        study = optuna.create_study(directions=["maximize", "minimize"])
+        trial = study.ask()
+        study.tell(trial, [0.8, 0.01])
+        frozen = study.trials[0]
+        with self.assertRaises(FileNotFoundError):
+            self.backend.cleanup_completed(self.trial_dir, frozen)
+        self.assertTrue(root_path.exists())
+        rates = dict.fromkeys(AUDIT_COLUMNS, 0.0)
+        rates.update(dict(zip(OBJECTIVE_COLUMNS, frozen.values, strict=True)))
+        (self.trial_dir / "objectives.json").write_text(json.dumps({"rates": rates}))
+        metrics = {
+            "trial_number": 0,
+            "objectives": {k: rates[k] for k in OBJECTIVE_COLUMNS},
+            "audit_metrics": {k: rates[k] for k in AUDIT_COLUMNS},
+        }
+        metrics["objectives"][OBJECTIVE_COLUMNS[0]] = 0.9
+        (self.trial_dir / "metrics.json").write_text(json.dumps(metrics))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.backend.cleanup_completed(self.trial_dir, frozen)
+        self.assertTrue(root_path.exists())
+        metrics["objectives"][OBJECTIVE_COLUMNS[0]] = 0.8
+        (self.trial_dir / "metrics.json").write_text(json.dumps(metrics))
+        # Simulate a kill just after unlink, before the final receipt is stored.
+        from pvfit.optimize.checkpoint import write_json
+
+        def interrupted_write(path, value):
+            if value["state"] == "deleted":
+                raise KeyboardInterrupt("after unlink")
+            write_json(path, value)
+
+        with patch("pvfit.optimize.checkpoint.write_json", interrupted_write):
+            with self.assertRaises(KeyboardInterrupt):
+                self.backend.cleanup_completed(self.trial_dir, frozen)
+        self.assertFalse(root_path.exists())
+        self.backend.cleanup_completed(self.trial_dir, frozen)
+        self.backend.cleanup_completed(self.trial_dir, frozen)
+        self.assertEqual(unrelated.read_bytes(), b"leave alone")
+        receipt = json.loads((self.trial_dir / "root_cleanup.json").read_text())
+        self.assertEqual(receipt["state"], "deleted")
+        self.assertEqual(receipt["bytes"], len(b"reconstruction"))
+
+    def test_external_runner_root_scoring_and_duplicate_reuse(self):
         # This executable stands in for Allen: consume the real generated argv
-        # and produce real monitoring ROOT trees. Conversion/analysis are real.
+        # and produce real monitoring ROOT trees. Direct ROOT scoring is real.
         repo = Path(__file__).parents[1].resolve()
         self.entrypoint.write_text(
             "import sys, json\nfrom pathlib import Path\n"
@@ -303,11 +387,22 @@ class AllenOptimizationTests(unittest.TestCase):
         self.assertEqual(
             [t.state for t in study.trials], [optuna.trial.TrialState.COMPLETE] * 2
         )
-        self.assertEqual(study.trials[0].values, [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(study.trials[0].values, [1.0, 0.0])
         self.assertEqual(study.trials[1].user_attrs["duplicate_of_trial_number"], 0)
-        with h5py.File(study_dir / "trial_0/fit_results.h5") as handle:
-            self.assertEqual(handle.attrs["source"], "Allen")
-            self.assertEqual(handle.attrs["reco_max_chi2_tukey"], 13.0)
+        self.assertFalse((study_dir / "trial_0/fit_results.h5").exists())
+        self.assertFalse((study_dir / "trial_0/histograms.root").exists())
+        cleanup = json.loads((study_dir / "trial_0/root_cleanup.json").read_text())
+        self.assertEqual(cleanup["state"], "deleted")
+        self.assertGreater(cleanup["bytes"], 0)
+        metrics = json.loads((study_dir / "trial_0/objectives.json").read_text())
+        self.assertEqual(metrics["source"], "Allen ROOT")
+        self.assertEqual(metrics["parameters"]["max_chi2_tukey"], 13.0)
+        self.assertNotIn(
+            "convert-allen", (study_dir / "trial_0/stdout.log").read_text()
+        )
+        for t in study.trials:
+            self.assertEqual(t.user_attrs["max_split_rate_true"], 0.005)
+            self.assertEqual(t.system_attrs["constraints"], [-0.005])
         self.assertFalse((study_dir / "trial_1/histograms.root").exists())
         self.assertTrue((study_dir / "all_trials.csv").is_file())
         # A changed external build at the same pathname cannot reuse the study.

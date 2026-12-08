@@ -8,6 +8,7 @@ CONFIG_NAMES = (
     "optimization.yaml",
     "allen.yaml",
     "optimization_allen.yaml",
+    "optimization_allen_claim.yaml",
 )
 
 

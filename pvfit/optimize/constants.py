@@ -1,67 +1,53 @@
-"""Shared constants for optimization and analysis."""
+"""Shared constants of the optimizer: the overall rates it optimizes and audits.
 
-# ── Analyses to run per trial (skip resolution/histogram/pull to save time) ───
-REQUIRED_ANALYSES = [
-    "efficiency_track",
-    "fake_rate_track",
-    "merge_rate",
-    "split_rate",
-]
+The names are the rate keys of :mod:`pvfit.optimize.metrics`, which match the
+overall analysis CSVs of ``pvfit analyze``.
+"""
 
-# ── Objective CSV specs ──────────────────────────────────────────────────────
-# Each tuple: (filename, column_name, export_column_name); every overall CSV
-# has the same columns (see analysis/binned_rate.py), so the column is 'rate'.
-OBJECTIVE_SPECS = [
-    (
-        "efficiency_overall_true_binned_pvfit_track_based.csv",
-        "rate",
-        "efficiency_true_overall",
-    ),
-    (
-        "fake_rate_overall_rec_binned_pvfit_track_based.csv",
-        "rate",
-        "fake_rate_rec_overall",
-    ),
-    (
-        "merge_rate_overall_true_binned_pvfit_track_based.csv",
-        "rate",
-        "merge_rate_true_overall",
-    ),
-    (
-        "split_rate_overall_rec_binned_pvfit_track_based.csv",
-        "rate",
-        "split_rate_rec_overall",
-    ),
-]
-
-# ── Audit (companion) metrics — not optimized, but exported for auditing ─────
-AUDIT_SPECS = [
-    (
-        "merge_rate_overall_rec_binned_pvfit_track_based.csv",
-        "rate",
-        "merge_rate_rec_overall",
-    ),
-    (
-        "split_rate_overall_true_binned_pvfit_track_based.csv",
-        "rate",
-        "split_rate_true_overall",
-    ),
-]
-
-# ── Derived from OBJECTIVE_SPECS — used by both optimize.py and notebooks ────
-OBJ_COLS = [spec[2] for spec in OBJECTIVE_SPECS]
+# ── Objectives, in the order a trial returns them ───────────────────────────
+OBJECTIVE_COLUMNS = (
+    "efficiency_true_overall",
+    "fake_rate_rec_overall",
+)
 OBJ_LABELS = [
     "Efficiency (true)",
     "Fake rate (rec)",
-    "Merge rate (true)",
-    "Split rate (rec)",
 ]
-OBJ_DIRS = ["max", "min", "min", "min"]
+OBJ_DIRS = ["max", "min"]
+DIRECTIONS = ["maximize", "minimize"]
+DEFAULT_MAX_SPLIT_RATE_TRUE = 0.005
 
-# Baseline from output/baseline/analysis
-BASELINE = {
-    "efficiency_true_overall": 0.7966079359013217,
-    "fake_rate_rec_overall": 0.015221333650444452,
-    "merge_rate_true_overall": 0.03328808824110802,
-    "split_rate_rec_overall": 0.003983708416327259,
+# ── Audit (companion) metrics — recorded with every trial, not optimized ────
+AUDIT_COLUMNS = (
+    "merge_rate_true_overall",
+    "merge_rate_rec_overall",
+    "split_rate_true_overall",
+    "split_rate_rec_overall",
+)
+
+# Used by pvfit/optimize/analysis.py and the notebooks
+OBJ_COLS = list(OBJECTIVE_COLUMNS)
+
+# ── Objective modes with two objectives (maximize efficiency, minimize fake) ─
+# claim_efficiency_fake optimizes the one-to-one claim rates of the claim_track
+# analysis and records the recall/purity efficiency and fake rate as audits.
+CLAIM_OBJECTIVE_MODE = "claim_efficiency_fake"
+CLAIM_OBJECTIVE_COLUMNS = (
+    "efficiency_claim_true_overall",
+    "fake_rate_claim_rec_overall",
+)
+TWO_OBJECTIVE_MODES = {
+    "efficiency_fake": (OBJECTIVE_COLUMNS, AUDIT_COLUMNS),
+    CLAIM_OBJECTIVE_MODE: (
+        CLAIM_OBJECTIVE_COLUMNS,
+        (*OBJECTIVE_COLUMNS, *AUDIT_COLUMNS),
+    ),
 }
+
+
+def objective_mode_of_columns(columns):
+    """The two-objective mode whose objectives are ``columns``, else None."""
+    for mode, (objectives, _) in TWO_OBJECTIVE_MODES.items():
+        if tuple(columns) == objectives:
+            return mode
+    return None

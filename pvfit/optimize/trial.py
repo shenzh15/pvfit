@@ -1,27 +1,27 @@
 """Trial sampling, execution, metric parsing, and metadata.
 
 A trial hands the sampled parameters to a backend (see :mod:`.backends`),
-which writes the reconstruction configuration and produces an HDF5 file. The
-trial then runs ``pvfit analyze`` on that file and reads the objectives from
-the analysis CSVs, so every backend is scored identically.
+which writes the reconstruction configuration and scores its final vertices.
+PVFit reads HDF5; Allen reads ROOT directly. Both use the same track-overlap
+counts and return ``objectives.json`` for the two objectives and configured rate constraints.
 """
 
 import copy
-import csv
 import glob
 import json
 import re
-import sys
 import traceback
-from dataclasses import replace
 from pathlib import Path
 
 import optuna
-import yaml
 
 from ..config_loader import AnalysisConfig
-from .backends import run_logged
-from .constants import AUDIT_SPECS, OBJECTIVE_SPECS, REQUIRED_ANALYSES
+from .constants import (
+    CLAIM_OBJECTIVE_MODE,
+    DEFAULT_MAX_SPLIT_RATE_TRUE,
+    TWO_OBJECTIVE_MODES,
+)
+from .constraints import constraint_metadata, rate_value
 
 
 def resolve_trial_input_root(
@@ -118,13 +118,24 @@ def persist_metrics(
     generation: int | None,
     param_sig: str,
     reused_from_trial: int | None,
+    max_split_rate_true: float | None,
+    max_merge_rate_true: float | None = None,
 ):
+    caps = {}
+    if max_split_rate_true is not None:
+        caps["max_split_rate_true"] = max_split_rate_true
+    if max_merge_rate_true is not None:
+        caps["max_merge_rate_true"] = max_merge_rate_true
     metrics = {
         "trial_number": trial_number,
         "sampled_params": sampled,
         **derived,
         "objectives": obj_values,
         "audit_metrics": audit_values,
+        **caps,
+        **constraint_metadata(
+            {**audit_values, **caps}, require_split="max_split_rate_true" in caps
+        ),
         "trial_output_dir": str(trial_dir),
         "trial_input_root": input_root,
         "generation": generation,
@@ -163,35 +174,15 @@ def backend_analysis_config(analysis_cfg, backend):
     return result
 
 
-def write_trial_analysis_config(analysis_cfg: dict, trial_dir: Path) -> Path:
-    """Keep evaluation thresholds fixed while varying reconstruction parameters."""
-    settings = replace(
-        AnalysisConfig.from_mapping(analysis_cfg), analyses=REQUIRED_ANALYSES
-    )
-    path = trial_dir / "analysis.yaml"
-    path.write_text(yaml.safe_dump(settings.to_mapping(), sort_keys=False))
-    return path
+def read_rates(metrics_path: Path) -> dict:
+    """The overall rates ``pvfit.optimize.metrics`` wrote for a finished trial."""
+    if not metrics_path.exists():
+        raise RuntimeError(f"missing objective output {metrics_path}")
+    return json.loads(metrics_path.read_text())["rates"]
 
 
-# ── CSV reader ───────────────────────────────────────────────────────────────
-def read_csv_value(csv_path: Path, column: str) -> float:
-    with open(csv_path) as f:
-        reader = csv.DictReader(f)
-        row = next(reader)
-    return float(row[column])
-
-
-def read_metrics(analysis_dir: Path, analysis_cfg: dict, specs, kind: str) -> dict:
-    """Read one value per spec from the analysis CSVs of a finished trial."""
-    label = AnalysisConfig.from_mapping(analysis_cfg).method_name
-    method_slug = f"{label}_Track_Based".lower().replace(" ", "_")
-    values = {}
-    for fname, col, export_col in specs:
-        csv_path = analysis_dir / fname.replace("pvfit_track_based", method_slug)
-        if not csv_path.exists():
-            raise RuntimeError(f"missing {kind} output {csv_path}")
-        values[export_col] = read_csv_value(csv_path, col)
-    return values
+# Distinguishes an omitted split cap (mode default) from an explicit None.
+_UNSET = object()
 
 
 # ── Objective function factory ───────────────────────────────────────────────
@@ -205,10 +196,35 @@ def make_objective(
     *,
     analysis_cfg: dict,
     search_space: dict,
+    metric_workers: int = 1,
+    max_split_rate_true: float | None | object = _UNSET,
+    max_merge_rate_true: float | None = None,
+    objective_mode: str = "efficiency_fake",
 ):
+    if objective_mode not in TWO_OBJECTIVE_MODES:
+        raise ValueError(f"Unknown objective mode: {objective_mode}")
+    objective_columns, audit_columns = TWO_OBJECTIVE_MODES[objective_mode]
+    claim = objective_mode == CLAIM_OBJECTIVE_MODE
     analysis_cfg = backend_analysis_config(analysis_cfg, backend)
+    thresholds = AnalysisConfig.from_mapping(analysis_cfg)
+    # The claim objective asks the scorer for its extra counters; its caps are
+    # all optional, while efficiency_fake always keeps a split cap.
+    score_arguments = (
+        ("--claim-min-shared-tracks", thresholds.claim_min_shared_tracks)
+        if claim
+        else ()
+    )
+    if max_split_rate_true is _UNSET:
+        max_split_rate_true = None if claim else DEFAULT_MAX_SPLIT_RATE_TRUE
+    if max_split_rate_true is None and not claim:
+        raise ValueError("efficiency_fake requires max_split_rate_true")
+    if max_split_rate_true is not None:
+        max_split_rate_true = rate_value(max_split_rate_true, "max_split_rate_true")
+    require_split = max_split_rate_true is not None
+    if max_merge_rate_true is not None:
+        max_merge_rate_true = rate_value(max_merge_rate_true, "max_merge_rate_true")
 
-    def objective(trial: optuna.Trial) -> tuple[float, float, float, float]:
+    def objective(trial: optuna.Trial) -> tuple[float, float]:
         sampled = sample_params(trial, search_space)
         trial_dir = study_dir / f"trial_{trial.number}"
         trial_dir.mkdir(parents=True, exist_ok=True)
@@ -219,7 +235,6 @@ def make_objective(
             config_path = backend.write_config(
                 base_cfg, sampled, trial_dir, trial_workers, input_root
             )
-            analysis_config_path = write_trial_analysis_config(analysis_cfg, trial_dir)
             derived = backend.derived(sampled, base_cfg)
         except (RuntimeError, OSError, KeyError, ValueError) as exc:
             write_failure_metadata(
@@ -234,25 +249,47 @@ def make_objective(
         trial.set_user_attr("trial_input_root", input_root)
         trial.set_user_attr("generation", generation)
         trial.set_user_attr("param_signature", param_sig)
+        if claim:
+            trial.set_user_attr("objective_mode", objective_mode)
+        if max_split_rate_true is not None:
+            trial.set_user_attr("max_split_rate_true", max_split_rate_true)
+        if max_merge_rate_true is not None:
+            trial.set_user_attr("max_merge_rate_true", max_merge_rate_true)
 
         try:
             duplicate_trial = find_duplicate_completed_trial(trial.study, sampled)
             if duplicate_trial is not None:
                 trial.set_user_attr("duplicate_of_trial_number", duplicate_trial.number)
 
-                obj_values = {
-                    export_col: val
-                    for (_, _, export_col), val in zip(
-                        OBJECTIVE_SPECS, duplicate_trial.values, strict=True
-                    )
-                }
+                if duplicate_trial.user_attrs.get("objective_mode") != (
+                    objective_mode if claim else None
+                ):
+                    raise ValueError("Cannot reuse a trial with a different objective")
+                obj_values = dict(
+                    zip(objective_columns, duplicate_trial.values, strict=True)
+                )
                 audit_values = {
-                    export_col: duplicate_trial.user_attrs.get(export_col, "")
-                    for _, _, export_col in AUDIT_SPECS
+                    name: rate_value(duplicate_trial.user_attrs.get(name), name)
+                    for name in audit_columns
+                }
+                if (
+                    duplicate_trial.user_attrs.get("max_split_rate_true")
+                    != max_split_rate_true
+                    or duplicate_trial.user_attrs.get("max_merge_rate_true")
+                    != max_merge_rate_true
+                ):
+                    raise ValueError(
+                        "Reused trial has different rate caps; use a new study name"
+                    )
+                obj_values = {
+                    name: rate_value(value, name) for name, value in obj_values.items()
                 }
                 for key, value in audit_values.items():
-                    if value != "":
-                        trial.set_user_attr(key, value)
+                    trial.set_user_attr(key, value)
+                for key, value in constraint_metadata(
+                    trial.user_attrs, require_split=require_split
+                ).items():
+                    trial.set_user_attr(key, value)
 
                 write_reuse_artifacts(trial_dir, duplicate_trial)
                 persist_metrics(
@@ -266,6 +303,8 @@ def make_objective(
                     generation=generation,
                     param_sig=param_sig,
                     reused_from_trial=duplicate_trial.number,
+                    max_split_rate_true=max_split_rate_true,
+                    max_merge_rate_true=max_merge_rate_true,
                 )
 
                 print(
@@ -274,37 +313,34 @@ def make_objective(
                 )
                 return tuple(duplicate_trial.values)
 
-            # ── Reconstruct, then evaluate with the shared analysis ───────────
-            hdf5_path = backend.reconstruct(config_path, trial_dir, root)
-            analysis_dir = trial_dir / "analysis"
-            run_logged(
-                [
-                    sys.executable,
-                    "-m",
-                    "pvfit",
-                    "analyze",
-                    "--input",
-                    hdf5_path,
-                    "--config",
-                    analysis_config_path,
-                    "--output",
-                    analysis_dir,
-                ],
+            # Allen reads its final ROOT vertices directly; PVFit reads HDF5.
+            data_path = backend.reconstruct(config_path, trial_dir, root)
+            metrics_path = backend.score(
+                data_path,
+                config_path,
                 trial_dir,
                 root,
-                "pvfit analyze",
+                thresholds,
+                metric_workers,
+                # efficiency_fake keeps the original call; claim adds its counters
+                **({"extra_arguments": score_arguments} if score_arguments else {}),
             )
 
-            obj_values = read_metrics(
-                analysis_dir, analysis_cfg, OBJECTIVE_SPECS, "objective"
-            )
-            audit_values = read_metrics(
-                analysis_dir, analysis_cfg, AUDIT_SPECS, "audit"
-            )
+            raw_rates = read_rates(metrics_path)
+            rates = {
+                name: rate_value(raw_rates[name], name)
+                for name in (*objective_columns, *audit_columns)
+            }
+            obj_values = {name: rates[name] for name in objective_columns}
+            audit_values = {name: rates[name] for name in audit_columns}
 
             # Store audit metrics as user attrs so they survive to export
             for k, v in audit_values.items():
                 trial.set_user_attr(k, v)
+            for key, value in constraint_metadata(
+                trial.user_attrs, require_split=require_split
+            ).items():
+                trial.set_user_attr(key, value)
 
             persist_metrics(
                 trial_dir,
@@ -317,12 +353,12 @@ def make_objective(
                 generation=generation,
                 param_sig=param_sig,
                 reused_from_trial=None,
+                max_split_rate_true=max_split_rate_true,
+                max_merge_rate_true=max_merge_rate_true,
             )
 
-            eff = obj_values["efficiency_true_overall"]
-            fake = obj_values["fake_rate_rec_overall"]
-            merge = obj_values["merge_rate_true_overall"]
-            split = obj_values["split_rate_rec_overall"]
+            eff, fake = (obj_values[name] for name in objective_columns)
+            split = audit_values["split_rate_true_overall"]
 
             derived_text = "".join(
                 f"  {key.removeprefix('derived_')}={value:.4f}"
@@ -331,9 +367,12 @@ def make_objective(
             print(
                 f"[Trial {trial.number}] "
                 f"eff={eff:.4f}  fake={fake:.4f}  "
-                f"merge={merge:.4f}  split={split:.4f}{derived_text}"
+                f"split_true={split:.4f} (cap={max_split_rate_true}, "
+                f"merge_true={audit_values['merge_rate_true_overall']:.4f}, "
+                f"merge_cap={max_merge_rate_true}, "
+                f"feasible={trial.user_attrs['is_feasible']}){derived_text}"
             )
-            return eff, fake, merge, split
+            return eff, fake
         except (
             RuntimeError,
             FileNotFoundError,

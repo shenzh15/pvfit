@@ -1,11 +1,15 @@
 # Study settings and search ranges; reconstruction/evaluation have their own files.
 study:
-  name: pvfit_nsga2_v1
+  name: pvfit_eff_fake_split_v2
   output_dir: output/optuna  # relative to the working directory
   n_trials: 200
   n_jobs: 3
   population_size: 50
   sampler_seed: 42
+
+# Fixed cap on split true PVs / all stored true PVs (0.5%).
+constraints:
+  max_split_rate_true: 0.005
 
 execution:
   backend: pvfit  # reconstruction program each trial runs (pvfit/optimize/backends)
@@ -13,6 +17,7 @@ execution:
   reconstruction_config: reconstruction.yaml
   analysis_config: analysis.yaml
   trial_workers: 20
+  metric_workers: 20  # processes counting a trial's objective rates
   all_input_files: false  # false: use only the first matching file
 
 # The PVFit optimizer varies these eight reconstruction parameters

@@ -36,7 +36,10 @@ def run_worker(manifest_path):
                 raise ValueError(f"Submitted configuration changed: {name}")
         base_cfg = load_config(folder / "allen.yaml")
         identity = execution_identity(
-            get_backend("allen"), base_cfg, manifest["input_pattern"], Path.cwd()
+            get_backend(load_config(manifest["config"])["execution"]["backend"]),
+            base_cfg,
+            manifest["input_pattern"],
+            Path.cwd(),
         )
         if identity != manifest["expected_identity"]:
             raise ValueError(

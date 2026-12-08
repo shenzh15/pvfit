@@ -1,14 +1,15 @@
 """Interface between the optimizer and one reconstruction program.
 
 A trial samples parameters; the backend turns them into that program's
-configuration, runs it, and returns an HDF5 file in the PVFit event layout.
-The optimizer then evaluates that file with ``pvfit analyze``, so every backend
-is scored by the same analysis code.
+configuration, runs it, and returns its reconstruction output. PVFit scores its
+HDF5; Allen scores final ROOT vertices directly. Both use the same event-level
+track-overlap counts.
 """
 
 import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -17,6 +18,7 @@ class Backend:
 
     name = ""
     analysis_method_name = None
+    metrics_module = "pvfit.optimize.metrics"
     # None: any number of trials may run at once. A GPU backend sets this to
     # the number of trials its device can serve concurrently.
     max_parallel_trials = None
@@ -48,8 +50,56 @@ class Backend:
         raise NotImplementedError
 
     def reconstruct(self, config_path, trial_dir, root):
-        """Run the reconstruction; return the produced HDF5 path."""
+        """Run the reconstruction; return the produced data path."""
         raise NotImplementedError
+
+    def cleanup_completed(self, trial_dir, trial):
+        """Release disposable data after the completed result is committed."""
+
+    def metric_settings(self, config_path):
+        """Extra scorer CLI arguments and its optional timeout."""
+        return [], None
+
+    def score(
+        self,
+        data_path,
+        config_path,
+        trial_dir,
+        root,
+        thresholds,
+        workers,
+        *,
+        extra_arguments=(),
+    ):
+        """Score without figures; return the JSON containing all six rates."""
+        output = trial_dir / "objectives.json"
+        if output.exists():
+            raise ValueError(f"Refusing stale objective output: {output}")
+        arguments, timeout = self.metric_settings(config_path)
+        run_logged(
+            [
+                sys.executable,
+                "-m",
+                self.metrics_module,
+                "--input",
+                data_path,
+                "--output",
+                output,
+                "--recall-threshold",
+                thresholds.recall_threshold,
+                "--purity-threshold",
+                thresholds.purity_threshold,
+                "--workers",
+                workers,
+                *arguments,
+                *extra_arguments,
+            ],
+            trial_dir,
+            root,
+            self.metrics_module,
+            timeout=timeout,
+        )
+        return output
 
 
 def run_logged(command, trial_dir, root, stage, *, timeout=None):

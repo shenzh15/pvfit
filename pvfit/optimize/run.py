@@ -1,7 +1,6 @@
 """Run or export an NSGA-II study; the ``pvfit optimize`` command."""
 
 import fcntl
-import json
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -9,12 +8,15 @@ import optuna
 
 from ..config_loader import AnalysisConfig, load_config
 from .backends import get_backend
+from .checkpoint import CheckpointRunner
 from .config import (
     check_study_configuration,
     implementation_fingerprint,
     input_fingerprint,
     load_optimization_settings,
 )
+from .constants import DIRECTIONS, TWO_OBJECTIVE_MODES
+from .constraints import require_two_objectives, trial_constraints
 from .export import export_results
 from .trial import (
     backend_analysis_config,
@@ -22,8 +24,6 @@ from .trial import (
     make_objective,
     resolve_trial_input_root,
 )
-
-DIRECTIONS = ["maximize", "minimize", "minimize", "minimize"]
 
 
 def run_optimization(config_path, overrides):
@@ -49,32 +49,6 @@ def study_lock(study_dir):
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
-
-
-def submission_trials_remaining(study, submission_dir, requested):
-    """Keep a Condor restart from adding the whole requested budget again.
-
-    Must run under study_lock. A killed attempt consumes one trial; completed
-    values stay in Optuna. Stale RUNNING attempts of this submission become FAIL.
-    """
-    budget_path = Path(submission_dir) / "trial_budget.json"
-    if budget_path.exists():
-        budget = json.loads(budget_path.read_text())
-    else:
-        count = len(study.trials)
-        budget = {"initial_trials": count, "target_trials": count + requested}
-        temporary = budget_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(budget, indent=2) + "\n")
-        temporary.replace(budget_path)
-    if len(study.trials) < budget["initial_trials"]:
-        raise ValueError("Study database lost trials recorded by this submission")
-    for trial in study.trials:
-        if (
-            budget["initial_trials"] <= trial.number < budget["target_trials"]
-            and trial.state == optuna.trial.TrialState.RUNNING
-        ):
-            study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-    return max(0, budget["target_trials"] - len(study.trials))
 
 
 def _run_study(settings, overrides):
@@ -108,15 +82,21 @@ def _run_study(settings, overrides):
         root=root,
     )
     study_dir.mkdir(parents=True, exist_ok=True)
+    columns = TWO_OBJECTIVE_MODES[settings["objective"]][0]
+    sampler = optuna.samplers.NSGAIISampler(
+        seed=settings["sampler_seed"],
+        population_size=settings["population_size"],
+        # A claim study may have no cap; then every trial is feasible.
+        constraints_func=trial_constraints if settings["constraints"] else None,
+    )
     study = optuna.create_study(
         study_name=study_name,
-        sampler=optuna.samplers.NSGAIISampler(
-            seed=settings["sampler_seed"], population_size=settings["population_size"]
-        ),
+        sampler=sampler,
         directions=DIRECTIONS,
         storage=storage,
         load_if_exists=True,
     )
+    require_two_objectives(study)
     for key in ("population_size", "sampler_seed"):
         existing = study.user_attrs.get(key)
         if existing is not None and existing != settings[key]:
@@ -129,6 +109,8 @@ def _run_study(settings, overrides):
         study,
         {
             "backend": backend.name,
+            "objectives": dict(zip(columns, DIRECTIONS, strict=True)),
+            "constraints": settings["constraints"],
             **(
                 {"backend_implementation": runtime_identity} if runtime_identity else {}
             ),
@@ -142,34 +124,58 @@ def _run_study(settings, overrides):
         },
     )
 
-    n_trials = settings["n_trials"]
-    if overrides.get("_submission_dir"):
-        n_trials = submission_trials_remaining(
-            study, overrides["_submission_dir"], n_trials
-        )
-
-    n_complete = sum(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
-    print(
-        f"Study '{study_name}' ({backend.name} backend): "
-        f"{n_complete} completed trials already in DB.\n"
-        f"Running {n_trials} more trial(s) "
-        f"(n_jobs={settings['n_jobs']}, population_size={settings['population_size']}, "
-        f"trial_workers={settings['trial_workers']}).\n"
-        f"Trial input_root: {trial_input_root}\nStudy output_dir: {study_dir}"
+    objective = make_objective(
+        backend,
+        base_cfg,
+        settings["trial_workers"],
+        trial_input_root,
+        study_dir,
+        root,
+        analysis_cfg=analysis_cfg,
+        search_space=settings["search_space"],
+        metric_workers=settings["metric_workers"],
+        objective_mode=settings["objective"],
+        **settings["constraints"],
     )
-    study.optimize(
-        make_objective(
-            backend,
-            base_cfg,
-            settings["trial_workers"],
-            trial_input_root,
+    if backend.name == "allen":
+        # Allen already requires n_jobs=1. Persist its sampler and in-flight
+        # trial, and budget successful evaluations rather than failed attempts.
+        runner = CheckpointRunner(
+            study,
             study_dir,
-            root,
-            analysis_cfg=analysis_cfg,
-            search_space=settings["search_space"],
-        ),
-        n_trials=n_trials,
-        n_jobs=settings["n_jobs"],
-        catch=(RuntimeError, FileNotFoundError, KeyError, ValueError, StopIteration),
-    )
-    export_results(study, study_dir)
+            on_complete=lambda trial: backend.cleanup_completed(
+                study_dir / f"trial_{trial.number}", trial
+            ),
+        )
+        submission = overrides.get("_submission_dir")
+        budget_dir = Path(submission) if submission else study_dir
+        print(
+            f"Study '{study_name}': {study_dir}; success budget {settings['n_trials']}"
+        )
+        try:
+            runner.run(
+                objective,
+                settings["search_space"],
+                settings["n_trials"],
+                budget_dir / "trial_budget.json",
+                renew_finished=not submission,
+                max_consecutive_failures=settings["max_consecutive_failures"],
+            )
+        finally:
+            # Completed results remain reviewable even after a graceful stop.
+            export_results(study, study_dir)
+    else:
+        # Concurrent PVFit trials keep their existing scheduling semantics.
+        study.optimize(
+            objective,
+            n_trials=settings["n_trials"],
+            n_jobs=settings["n_jobs"],
+            catch=(
+                RuntimeError,
+                FileNotFoundError,
+                KeyError,
+                ValueError,
+                StopIteration,
+            ),
+        )
+        export_results(study, study_dir)

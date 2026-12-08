@@ -4,8 +4,15 @@ import csv
 from pathlib import Path
 
 import optuna
+import pandas as pd
 
-from .constants import AUDIT_SPECS, OBJECTIVE_SPECS
+from .analysis import compute_pareto_mask
+from .constants import (
+    CLAIM_OBJECTIVE_MODE,
+    TWO_OBJECTIVE_MODES,
+    objective_mode_of_columns,
+)
+from .constraints import constraint_metadata, rate_value, require_two_objectives
 
 
 def trial_columns(trials) -> tuple[list[str], list[str]]:
@@ -18,24 +25,40 @@ def trial_columns(trials) -> tuple[list[str], list[str]]:
 
 
 def _trial_to_row(
-    t: optuna.trial.FrozenTrial, param_cols: list[str], derived_cols: list[str]
+    t: optuna.trial.FrozenTrial,
+    param_cols: list[str],
+    derived_cols: list[str],
+    objective_mode: str = "efficiency_fake",
 ) -> dict:
     """Flatten a trial into the export row dict."""
+    objective_columns, audit_columns = TWO_OBJECTIVE_MODES[objective_mode]
     row: dict = {
         "trial_number": t.number,
         "state": t.state.name,
     }
     # Objectives (only present for COMPLETE trials)
     if t.values is not None:
-        for (_, _, export_col), val in zip(OBJECTIVE_SPECS, t.values, strict=True):
-            row[export_col] = val
+        for export_col, val in zip(objective_columns, t.values, strict=True):
+            row[export_col] = rate_value(val, export_col)
     else:
-        for _, _, export_col in OBJECTIVE_SPECS:
+        for export_col in objective_columns:
             row[export_col] = ""
 
     # Audit metrics from user attrs (may be absent for failed trials)
-    for _, _, export_col in AUDIT_SPECS:
+    for export_col in audit_columns:
         row[export_col] = t.user_attrs.get(export_col, "")
+
+    row["max_split_rate_true"] = t.user_attrs.get("max_split_rate_true", "")
+    row["max_merge_rate_true"] = t.user_attrs.get("max_merge_rate_true", "")
+    row["merge_constraint"] = ""
+    row["split_constraint"] = ""
+    row["is_feasible"] = ""
+    if t.state == optuna.trial.TrialState.COMPLETE:
+        row.update(
+            constraint_metadata(
+                t.user_attrs, require_split=objective_mode != CLAIM_OBJECTIVE_MODE
+            )
+        )
 
     # Sampled params
     for col in param_cols:
@@ -109,6 +132,16 @@ def export_generation_summary(
 def export_results(study: optuna.Study, study_dir: Path):
     """Export all trials and Pareto front to CSV files."""
     study_dir.mkdir(parents=True, exist_ok=True)
+    require_two_objectives(study)
+    objectives = study.user_attrs.get("task_configuration", {}).get("objectives")
+    objective_mode = (
+        "efficiency_fake"
+        if objectives is None
+        else objective_mode_of_columns(objectives)
+    )
+    if objective_mode is None:
+        raise ValueError(f"Unknown study objectives: {list(objectives)}")
+    objective_columns, audit_columns = TWO_OBJECTIVE_MODES[objective_mode]
 
     all_trials = study.trials
     completed = [t for t in all_trials if t.state == optuna.trial.TrialState.COMPLETE]
@@ -116,8 +149,15 @@ def export_results(study: optuna.Study, study_dir: Path):
 
     header = (
         ["trial_number", "state"]
-        + [c for _, _, c in OBJECTIVE_SPECS]
-        + [c for _, _, c in AUDIT_SPECS]
+        + list(objective_columns)
+        + list(audit_columns)
+        + [
+            "max_split_rate_true",
+            "max_merge_rate_true",
+            "split_constraint",
+            "merge_constraint",
+            "is_feasible",
+        ]
         + param_cols
         + derived_cols
         + [
@@ -128,34 +168,44 @@ def export_results(study: optuna.Study, study_dir: Path):
             "duplicate_of_trial_number",
         ]
     )
-    all_rows: list[dict] = []
+    all_rows = [
+        _trial_to_row(t, param_cols, derived_cols, objective_mode) for t in all_trials
+    ]
+    complete_rows = pd.DataFrame(
+        [row for row in all_rows if row["state"] == "COMPLETE"], columns=header
+    )
+    front_ids = set(
+        complete_rows.loc[
+            compute_pareto_mask(complete_rows, obj_cols=list(objective_columns)),
+            "trial_number",
+        ]
+    )
+    pareto = [t for t in completed if t.number in front_ids]
 
     # all_trials.csv — every trial (all states)
     all_path = study_dir / "all_trials.csv"
     with open(all_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=header)
         writer.writeheader()
-        for t in all_trials:
-            row = _trial_to_row(t, param_cols, derived_cols)
-            all_rows.append(row)
-            writer.writerow(row)
+        writer.writerows(all_rows)
     print(f"All trials ({len(all_trials)}, {len(completed)} complete) → {all_path}")
 
-    # pareto_front.csv — best (non-dominated) completed trials
-    pareto = study.best_trials
+    # Apply feasibility BEFORE dominance, even when re-exporting a loaded study.
+    # An infeasible point cannot hide a feasible point it otherwise dominates.
     pareto_path = study_dir / "pareto_front.csv"
     with open(pareto_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=header)
         writer.writeheader()
         for t in pareto:
-            writer.writerow(_trial_to_row(t, param_cols, derived_cols))
+            writer.writerow(_trial_to_row(t, param_cols, derived_cols, objective_mode))
     print(f"Pareto front ({len(pareto)} trials) → {pareto_path}")
 
     # Console summary
     print("\n── Pareto Front ──")
-    print(f"{'trial':>6}  {'eff':>7}  {'fake':>7}  {'merge':>7}  {'split':>7}")
+    print(f"{'trial':>6}  {'eff':>7}  {'fake':>7}  {'split_true':>10}")
     for t in sorted(pareto, key=lambda t: -(t.values[0] if t.values else 0)):
-        e, f_, m, s = t.values
-        print(f"{t.number:>6}  {e:>7.4f}  {f_:>7.4f}  {m:>7.4f}  {s:>7.4f}")
+        e, f_ = t.values
+        s = t.user_attrs["split_rate_true_overall"]
+        print(f"{t.number:>6}  {e:>7.4f}  {f_:>7.4f}  {s:>10.5f}")
 
     export_generation_summary(study, all_rows, study_dir)

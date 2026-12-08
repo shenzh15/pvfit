@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .constants import OBJ_COLS, OBJ_DIRS
+from .constants import CLAIM_OBJECTIVE_COLUMNS, OBJ_COLS, OBJ_DIRS
 
 
 def compute_pareto_mask(
@@ -15,15 +15,24 @@ def compute_pareto_mask(
     obj_cols: list[str] | None = None,
     obj_dirs: list[str] | None = None,
 ) -> pd.Series:
-    """Return a boolean mask marking the non-dominated rows in df."""
+    """Mark finite, non-dominated rows, excluding rows with is_feasible != True.
+
+    Feasibility is applied before dominance: an infeasible point must not hide
+    an otherwise acceptable point. Without an is_feasible column this is the
+    generic unconstrained helper; load_study_data requires constraint metadata.
+    """
     if obj_cols is None:
         obj_cols = OBJ_COLS
     if obj_dirs is None:
         obj_dirs = OBJ_DIRS
 
+    if len(obj_cols) != len(obj_dirs) or any(d not in ("min", "max") for d in obj_dirs):
+        raise ValueError("Every objective needs a min/max direction")
     values = df[obj_cols].to_numpy(dtype=float)
     maximize = [direction == "max" for direction in obj_dirs]
-    is_pareto = np.ones(len(df), dtype=bool)
+    is_pareto = np.isfinite(values).all(axis=1)
+    if "is_feasible" in df:
+        is_pareto &= df["is_feasible"].eq(True).to_numpy()
 
     for i in range(len(values)):
         if not is_pareto[i]:
@@ -67,7 +76,44 @@ def load_study_data(
     """
     study_dir = Path(study_dir)
     df_all = pd.read_csv(study_dir / "all_trials.csv")
+    # A claim_efficiency_fake export carries the claim objectives; its caps
+    # are optional. The efficiency_fake export always carries a split cap.
+    claim = set(CLAIM_OBJECTIVE_COLUMNS).issubset(df_all.columns)
+    obj_cols = list(CLAIM_OBJECTIVE_COLUMNS) if claim else list(OBJ_COLS)
+    required = {"max_split_rate_true", "split_rate_true_overall"}
+    if not required.issubset(df_all.columns):
+        raise ValueError(
+            "Study export lacks split constraint metadata; use the original optimizer version for old studies"
+        )
     df = df_all[df_all["state"] == "COMPLETE"].copy()
+    split_capped = not claim or df["max_split_rate_true"].notna().any()
+    checked = df[
+        [*obj_cols, "split_rate_true_overall"]
+        + (["max_split_rate_true"] if split_capped else [])
+    ].to_numpy(dtype=float)
+    if not np.isfinite(checked).all() or ((checked < 0) | (checked > 1)).any():
+        raise ValueError(
+            "Completed trials contain missing or invalid rates/constraints"
+        )
+    df["is_feasible"] = (
+        df["split_rate_true_overall"] <= df["max_split_rate_true"]
+        if split_capped
+        else True
+    )
+    if "max_merge_rate_true" in df and df["max_merge_rate_true"].notna().any():
+        checked_merge = df[["max_merge_rate_true", "merge_rate_true_overall"]].to_numpy(
+            dtype=float
+        )
+        if (
+            not np.isfinite(checked_merge).all()
+            or ((checked_merge < 0) | (checked_merge > 1)).any()
+        ):
+            raise ValueError(
+                "Completed trials contain missing or invalid merge rates/constraints"
+            )
+        df["is_feasible"] &= df["merge_rate_true_overall"] <= df["max_merge_rate_true"]
+    elif "merge_constraint" in df and df["merge_constraint"].notna().any():
+        raise ValueError("Study export lacks merge constraint caps")
     df = df.sort_values("trial_number").reset_index(drop=True)
 
     if "param_signature" in df.columns:
@@ -78,7 +124,7 @@ def load_study_data(
         pareto_signatures = None
 
     df_unique = df_unique.reset_index(drop=True)
-    df_unique["is_pareto"] = compute_pareto_mask(df_unique)
+    df_unique["is_pareto"] = compute_pareto_mask(df_unique, obj_cols=obj_cols)
     df_unique["is_unique_representative"] = True
 
     representative_trials = set(df_unique["trial_number"])
@@ -190,17 +236,4 @@ def pareto_2d(
     min_col: str,
 ) -> pd.DataFrame:
     """Find the 2D non-dominated front: maximize max_col, minimize min_col."""
-    pts = df[[max_col, min_col]].values
-    is_pareto = np.ones(len(pts), dtype=bool)
-    for i in range(len(pts)):
-        if not is_pareto[i]:
-            continue
-        for j in range(len(pts)):
-            if i == j or not is_pareto[j]:
-                continue
-            # j dominates i if j is at least as good on both and strictly better on one
-            if pts[j, 0] >= pts[i, 0] and pts[j, 1] <= pts[i, 1]:
-                if pts[j, 0] > pts[i, 0] or pts[j, 1] < pts[i, 1]:
-                    is_pareto[i] = False
-                    break
-    return df[is_pareto].copy()
+    return df[compute_pareto_mask(df, [max_col, min_col], ["max", "min"])].copy()

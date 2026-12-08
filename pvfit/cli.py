@@ -140,7 +140,11 @@ def _add_optimize_options(parser):
     )
     parser.add_argument("--study-name", help="Override study.name")
     parser.add_argument("--output-dir", type=Path, help="Override study.output_dir")
-    parser.add_argument("--n-trials", type=int, help="Number of additional trials")
+    parser.add_argument(
+        "--n-trials",
+        type=int,
+        help="Additional trials (Allen: successful trials; pending batch resumes first)",
+    )
     parser.add_argument("--n-jobs", type=int, help="Parallel trial jobs")
     parser.add_argument("--population-size", type=int, help="NSGA-II population size")
     parser.add_argument("--sampler-seed", type=int, help="NSGA-II sampler seed")
