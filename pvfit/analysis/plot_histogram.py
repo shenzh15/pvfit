@@ -14,6 +14,8 @@ Files written before ``seeds/`` existed fall back to ``rec_vertices/{z,t}_seed``
 The optional file attribute ``@source`` (e.g. "PVFit", "Allen") labels the plot.
 """
 
+import subprocess
+import tempfile
 from pathlib import Path
 
 import h5py
@@ -23,6 +25,7 @@ import matplotlib.pyplot as plt
 import mplhep as hep
 import numpy as np
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator
+from matplotlib.transforms import ScaledTranslation
 
 
 def _read_points(event_group, group_name, *optional, z="z", t="t"):
@@ -159,7 +162,15 @@ def load_event_histogram(hdf5_path, *, run_number=None, event_number=None):
 
 
 def plot_event_histogram(
-    hdf5_path, output_dir, settings, *, run_number=None, event_number=None, label=None
+    hdf5_path,
+    output_dir,
+    settings,
+    *,
+    run_number=None,
+    event_number=None,
+    label=None,
+    truth_only=False,
+    single_column=False,
 ):
     """Plot the seeding histogram and vertex overlays in the LHCb2 style.
 
@@ -174,11 +185,16 @@ def plot_event_histogram(
         event_number: Original event number, not the internal HDF5 group ID.
             Omit both numbers to plot the first stored event (smallest internal ID)
         label: Producer label; defaults to the file's @source attribute
+        truth_only: Show only filled true-vertex markers, without point labels,
+            and place the legend inside the data area.
+        single_column: Use an 85 mm wide, title-free truth-only publication layout.
 
     Returns:
         Path of the saved PDF, or None if the event could not be plotted
     """
     print("Plotting 2D Histogram...")
+    if single_column:
+        truth_only = True
 
     draw_fixed_ellipses = settings.draw_fixed_ellipses
     if draw_fixed_ellipses:
@@ -219,14 +235,49 @@ def plot_event_histogram(
                 "ytick.major.pad": 3,
             }
         )
-        return _draw_event_histogram(data, output_dir, settings, label)
+        if single_column:
+            plt.rcParams.update(
+                {
+                    "font.size": 8,
+                    "axes.linewidth": 0.55,
+                    "xtick.major.size": 3,
+                    "ytick.major.size": 3,
+                    "xtick.minor.size": 1.5,
+                    "ytick.minor.size": 1.5,
+                    "xtick.major.width": 0.5,
+                    "ytick.major.width": 0.5,
+                    "xtick.minor.width": 0.4,
+                    "ytick.minor.width": 0.4,
+                    "xtick.major.pad": 3,
+                    "ytick.major.pad": 2,
+                    "savefig.bbox": None,
+                    "pdf.fonttype": 42,
+                }
+            )
+        return _draw_event_histogram(
+            data,
+            output_dir,
+            settings,
+            label,
+            truth_only=truth_only,
+            single_column=single_column,
+        )
 
 
-def _draw_event_histogram(data, output_dir, settings, label):
+def _draw_event_histogram(
+    data, output_dir, settings, label, *, truth_only=False, single_column=False
+):
     """Render inside the caller's temporary LHCb2 style context."""
-    fig, ax = plt.subplots(figsize=(8.4, 6.8))
-    # Keep a conventional 4:3 data area; reserve compact space for the legend.
-    fig.subplots_adjust(left=0.13, right=0.83, bottom=0.14, top=0.78)
+    fig, ax = plt.subplots(
+        figsize=(85 / 25.4, 58 / 25.4) if single_column else (8.4, 6.8)
+    )
+    if single_column:
+        # Fixed physical page width; retain a 4:3 data box and room for labels.
+        fig.subplots_adjust(
+            left=0.155, right=0.815, bottom=0.20, top=0.20 + 0.66 * 85 / 58 * 0.75
+        )
+    else:
+        fig.subplots_adjust(left=0.13, right=0.83, bottom=0.14, top=0.78)
     ax.set_box_aspect(0.75)
     z_edges, t_edges = data["z_edges"], data["t_edges"]
 
@@ -238,6 +289,8 @@ def _draw_event_histogram(data, output_dir, settings, label):
         z_edges, t_edges, H_plot, cmap="jet", shading="auto", rasterized=True
     )
     true, seeds, rec = data["true"], data["seeds"], data["rec"]
+    if truth_only:
+        seeds, rec = None, None
     true_color, seed_color, rec_color = "#bd1f36", "#218c47", "#d97706"
     # Thin white outlines separate the overlays from similarly coloured bins.
     marker_outline = [path_effects.withStroke(linewidth=1.6, foreground="white")]
@@ -246,31 +299,36 @@ def _draw_event_histogram(data, output_dir, settings, label):
         ax.scatter(
             true["z"],
             true["t"],
-            s=24,
-            facecolors="none",
-            edgecolors=true_color,
-            linewidths=0.8,
+            s=2.0 if single_column else 24,
+            facecolors=true_color if truth_only else "none",
+            edgecolors="white" if single_column else true_color,
+            linewidths=0.15 if single_column else 0.8,
             marker="o",
-            label=f"True vertices ({len(true['z'])})",
-            path_effects=marker_outline,
+            label="True vertices"
+            if single_column
+            else f"True vertices ({len(true['z'])})",
+            path_effects=[] if single_column else marker_outline,
             zorder=5,
         )
-        ids = true.get("vertex_id", np.arange(len(true["z"])))
-        for i in range(len(true["z"])):
-            text = f"{int(ids[i])}"
-            if "track_indices" in true:
-                text += f"({len(true['track_indices'][i])})"
-            ax.annotate(
-                text,
-                xy=(true["z"][i], true["t"][i]),
-                xytext=(4, 4),
-                textcoords="offset points",
-                fontsize=7,
-                color=true_color,
-                fontweight="normal",
-                path_effects=[path_effects.withStroke(linewidth=1, foreground="white")],
-                zorder=6,
-            )
+        if not truth_only:
+            ids = true.get("vertex_id", np.arange(len(true["z"])))
+            for i in range(len(true["z"])):
+                text = f"{int(ids[i])}"
+                if "track_indices" in true:
+                    text += f"({len(true['track_indices'][i])})"
+                ax.annotate(
+                    text,
+                    xy=(true["z"][i], true["t"][i]),
+                    xytext=(4, 4),
+                    textcoords="offset points",
+                    fontsize=7,
+                    color=true_color,
+                    fontweight="normal",
+                    path_effects=[
+                        path_effects.withStroke(linewidth=1, foreground="white")
+                    ],
+                    zorder=6,
+                )
 
     if seeds is not None and len(seeds["z"]) > 0:
         ax.scatter(
@@ -342,18 +400,45 @@ def _draw_event_histogram(data, output_dir, settings, label):
     position = ax.get_position()
     cbar_axes = fig.add_axes([position.x1 + 0.025, position.y0, 0.022, position.height])
     cbar = fig.colorbar(im, cax=cbar_axes)
-    cbar.set_label("Track density", fontsize=16, labelpad=7)
-    cbar.ax.tick_params(labelsize=12)
-    cbar.ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
-    cbar.outline.set_linewidth(0.7)
-    ax.set_xlabel(r"$z_{\mathrm{POCA}}$ [mm]", fontsize=18, labelpad=4)
-    ax.set_ylabel(r"$t_{\mathrm{POCA}}$ [ns]", fontsize=18, labelpad=4)
-    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+    cbar.set_label(
+        "Bin content",
+        fontsize=8 if single_column else 16,
+        labelpad=3 if single_column else 7,
+    )
+    cbar.ax.tick_params(
+        labelsize=7 if single_column else 12,
+        length=2.5 if single_column else 4.5,
+        width=0.5 if single_column else 0.65,
+        pad=2 if single_column else 3,
+    )
+    cbar.ax.yaxis.set_major_locator(MaxNLocator(nbins=4 if single_column else 5))
+    cbar.outline.set_linewidth(0.55 if single_column else 0.7)
+    ax.set_xlabel(
+        r"$z_{\mathrm{poca}}$ [mm]",
+        fontsize=9 if single_column else 18,
+        labelpad=3 if single_column else 4,
+    )
+    ax.set_ylabel(
+        r"$t_{\mathrm{poca}}$ [ns]",
+        fontsize=9 if single_column else 18,
+        labelpad=3 if single_column else 4,
+    )
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=4 if single_column else 6))
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax.xaxis.set_minor_locator(AutoMinorLocator(5))
     ax.yaxis.set_minor_locator(AutoMinorLocator(5))
-    ax.tick_params(axis="both", which="major", labelsize=14)
+    ax.tick_params(axis="both", which="major", labelsize=7.5 if single_column else 14)
     ax.grid(False)
+    if single_column:
+        # Keep labels close to the axis; separate the two labels at the corner.
+        for value, tick_label in zip(
+            ax.get_xticks(), ax.get_xticklabels(), strict=True
+        ):
+            if np.isclose(value, ax.get_xlim()[0]):
+                tick_label.set_transform(
+                    tick_label.get_transform()
+                    + ScaledTranslation(2 / 72, 0, fig.dpi_scale_trans)
+                )
 
     if data["run_number"] is not None:
         identity = f"Run {data['run_number']}, event {data['event_number']}"
@@ -366,36 +451,101 @@ def _draw_event_histogram(data, output_dir, settings, label):
     producer = label or data["source"]
     header = f"{producer}  |  {identity}" if producer else identity
     handles, labels = ax.get_legend_handles_labels()
-    ax.text(
-        0,
-        1.045 + 0.055 * ((len(handles) + 1) // 2) if handles else 1.025,
-        header,
-        transform=ax.transAxes,
-        ha="left",
-        va="bottom",
-        fontsize=12,
-    )
+    if not single_column:
+        ax.text(
+            0,
+            1.025
+            if truth_only or not handles
+            else 1.045 + 0.055 * ((len(handles) + 1) // 2),
+            header,
+            transform=ax.transAxes,
+            ha="left",
+            va="bottom",
+            fontsize=12,
+        )
     if handles:
-        ax.legend(
+        legend_options = (
+            dict(loc="upper right", ncols=1, borderaxespad=0.8)
+            if truth_only
+            else dict(
+                loc="lower left", bbox_to_anchor=(0, 1.015), ncols=2, borderaxespad=0
+            )
+        )
+        legend = ax.legend(
             handles,
             labels,
-            loc="lower left",
-            bbox_to_anchor=(0, 1.015),
-            ncols=2,
-            fontsize=10.5,
+            fontsize=7.5 if single_column else 10.5,
+            markerscale=1.8 if single_column else 1.0,
             frameon=False,
-            borderaxespad=0,
             handlelength=1.4,
             handletextpad=0.45,
             columnspacing=1.2,
+            **legend_options,
         )
+        if single_column:
+            # Avoid hiding populated bins in events with isolated time outliers.
+            iz, it = np.nonzero(data["histogram"] > 0)
+            occupied = ax.transData.transform(
+                np.column_stack(
+                    (
+                        (z_edges[iz] + z_edges[iz + 1]) / 2,
+                        (t_edges[it] + t_edges[it + 1]) / 2,
+                    )
+                )
+            )
+            candidates = []
+            for location in ("upper right", "upper left", "lower right", "lower left"):
+                legend.set_loc(location)
+                fig.canvas.draw()
+                box = legend.get_window_extent(fig.canvas.get_renderer()).expanded(
+                    1.06, 1.3
+                )
+                covered = (
+                    (occupied[:, 0] >= box.x0)
+                    & (occupied[:, 0] <= box.x1)
+                    & (occupied[:, 1] >= box.y0)
+                    & (occupied[:, 1] <= box.y1)
+                ).sum()
+                candidates.append((int(covered), location))
+                if covered == 0:
+                    break
+            _, location = min(candidates, key=lambda item: item[0])
+            legend.set_loc(location)
+            print(f"Legend location: {location}")
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
     output_file = output_path / filename
-    fig.savefig(output_file, dpi=300, bbox_inches="tight", pad_inches=0.04)
+    if single_column:
+        # Normalise the LHCb2 OpenType font embedding for portable paper PDFs.
+        with tempfile.TemporaryDirectory(prefix="pvfit_column_pdf_") as tmp:
+            raw = Path(tmp) / "raw.pdf"
+            fig.savefig(raw, dpi=600, bbox_inches=None, pad_inches=0)
+            subprocess.run(
+                [
+                    "gs",
+                    "-q",
+                    "-dBATCH",
+                    "-dNOPAUSE",
+                    "-sDEVICE=pdfwrite",
+                    "-dCompatibilityLevel=1.5",
+                    "-dEmbedAllFonts=true",
+                    "-dSubsetFonts=true",
+                    "-dDownsampleColorImages=false",
+                    "-dDownsampleGrayImages=false",
+                    f"-sOutputFile={output_file}",
+                    str(raw),
+                ],
+                check=True,
+                capture_output=True,
+            )
+    else:
+        fig.savefig(output_file, dpi=300, bbox_inches="tight", pad_inches=0.04)
     fig.savefig(
-        output_file.with_suffix(".png"), dpi=240, bbox_inches="tight", pad_inches=0.04
+        output_file.with_suffix(".png"),
+        dpi=400 if single_column else 240,
+        bbox_inches=None if single_column else "tight",
+        pad_inches=0 if single_column else 0.04,
     )
     plt.close(fig)
     print(f"Plot saved as {output_file}")
