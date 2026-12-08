@@ -26,7 +26,7 @@ def fast_erf(x):
 
 
 def gauss_integral(x):
-    """Gaussian integral function (cumulative distribution).
+    """Standard normal cumulative distribution at x, as Allen's normcdff.
 
     Args:
         x (float): Input value
@@ -34,8 +34,10 @@ def gauss_integral(x):
     Returns:
         float: Gaussian integral from -inf to x
     """
-    inv_sqrt2 = 1 / math.sqrt(2)  # ≈ 0.707106781
-    return 0.5 * (1 + fast_erf(x * inv_sqrt2))
+    return 0.5 * (1 + math.erf(x * _INV_SQRT2))
+
+
+_INV_SQRT2 = 1 / math.sqrt(2)
 
 
 def integ_for_threshold_cut(h, z, t, d):

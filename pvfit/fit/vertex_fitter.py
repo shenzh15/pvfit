@@ -129,9 +129,7 @@ def _fill_cache(cache, tracks, i, result):
     cache["HWH33_cache"][i] = 1 / c55
 
 
-def _assign_track_to_closest_vertex(
-    tracks, i, vertex_rec_info, max_track_seed_chi2, cache
-):
+def _assign_track_to_closest_vertex(tracks, i, vertex_rec_info, max_chi2_tukey, cache):
     """Find closest vertex for track i, assign it, and update cache.
 
     Returns True if the track was assigned, False otherwise.
@@ -143,10 +141,14 @@ def _assign_track_to_closest_vertex(
         )
         return False
 
+    # The assignment score is the fit chi2 at the seed: x and y extrapolated to
+    # the seed z, the track time propagated along z (Allen's
+    # pv_beamline_assign_tracks since 2026-10-15; before, it compared the
+    # unpropagated time).
     track_info = extract_track_info_for_chi2(tracks, i)
     vertex_closest = None
     result_closest = None
-    trackvtxchi2_min = max_track_seed_chi2
+    trackvtxchi2_min = max_chi2_tukey
 
     for vertex in vertex_rec_info:
         result = calculate_track_vertex_chi2(track_info, vertex)
@@ -179,7 +181,7 @@ def _build_cache_for_vertex(tracks, vertex):
 
 
 def assign_tracks_to_vertices(
-    tracks, vertex_rec_info, *, max_track_seed_chi2, min_tracks_per_seed
+    tracks, vertex_rec_info, *, max_chi2_tukey, min_tracks_per_seed
 ):
     """
     Assign tracks to closest vertices using chi2 distance (Allen's
@@ -188,7 +190,7 @@ def assign_tracks_to_vertices(
     Args:
         tracks: track arrays from track_arrays()
         vertex_rec_info: List of reconstructed vertex dictionaries
-        max_track_seed_chi2: a track joins its closest seed only below this chi2
+        max_chi2_tukey: a track joins its closest seed only below this chi2
         min_tracks_per_seed: seeds with fewer tracks are removed and their
                              tracks reassigned to the nearest remaining seed;
                              0 keeps every seed
@@ -202,7 +204,7 @@ def assign_tracks_to_vertices(
     # Initial track-to-vertex assignment
     for i in range(n_tracks):
         _assign_track_to_closest_vertex(
-            tracks, i, vertex_rec_info, max_track_seed_chi2, cache
+            tracks, i, vertex_rec_info, max_chi2_tukey, cache
         )
 
     # Remove seeds with too few tracks, reassign orphaned tracks
@@ -224,7 +226,7 @@ def assign_tracks_to_vertices(
         if vertex_rec_info:
             for i in orphaned_tracks:
                 _assign_track_to_closest_vertex(
-                    tracks, i, vertex_rec_info, max_track_seed_chi2, cache
+                    tracks, i, vertex_rec_info, max_chi2_tukey, cache
                 )
 
     return cache
@@ -289,6 +291,7 @@ def fit_vertices(
         Iter = 0
         maxDeltaZ = max_delta_z_converged
         converged = False
+        singular = False
         cov_00 = cov_11 = cov_22 = cov_33 = None
 
         # Iterative fitting
@@ -369,7 +372,8 @@ def fit_vertices(
                 - a02**2 * a11 * a33
             )
 
-            if abs(det) < 1e-12:
+            if abs(det) <= 1e-12:
+                singular = True
                 break
 
             # Inverse matrix elements
@@ -406,9 +410,9 @@ def fit_vertices(
             converged = abs(delta_z) < maxDeltaZ
             Iter += 1
 
-        if cov_00 is None:
-            # Singular on the first iteration: no fit and no vertex, as Allen's
-            # fit_vertex reports failure and the seed is not written out.
+        if singular or cov_00 is None:
+            # A singular solve at any iteration fails the fit: no vertex, as
+            # Allen's fit_vertex reports failure and the seed is not written out.
             rejected.append(vertex)
             continue
 
@@ -421,7 +425,10 @@ def fit_vertices(
             rejected.append(vertex)
             continue
 
-        # Save fitted parameters
+        # Save fitted parameters; n_tracks_weighted is Allen's nTracks, the
+        # sum of the Tukey weights of the last iteration
+        vertex["n_tracks_weighted"] = sum_weight
+        vertex["chi2"] = totol_chi2
         vertex["Params_rec_x"] = Params_rec_x
         vertex["Params_rec_y"] = Params_rec_y
         vertex["Params_rec_z"] = Params_rec_z
@@ -439,7 +446,6 @@ def fit_reconstructed_vertices(
     event_data_selected,
     vertex_rec_info,
     *,
-    max_track_seed_chi2,
     min_tracks_per_seed,
     max_chi2_tukey,
     max_fit_iterations,
@@ -453,8 +459,9 @@ def fit_reconstructed_vertices(
     Args:
         event_data_selected: Input track DataFrame, including rows outside the seed window
         vertex_rec_info: List of reconstructed vertex dictionaries
-        max_track_seed_chi2, min_tracks_per_seed: see assign_tracks_to_vertices
-        max_chi2_tukey, max_fit_iterations, max_delta_z_converged,
+        min_tracks_per_seed: see assign_tracks_to_vertices
+        max_chi2_tukey: Tukey fit weights; assignment always chooses the closest seed
+        max_fit_iterations, max_delta_z_converged,
         max_vertex_rho2, is_adaptive_tukey: see fit_vertices
 
     Returns:
@@ -466,7 +473,7 @@ def fit_reconstructed_vertices(
     cache_data = assign_tracks_to_vertices(
         tracks,
         vertex_rec_info,
-        max_track_seed_chi2=max_track_seed_chi2,
+        max_chi2_tukey=np.inf,
         min_tracks_per_seed=min_tracks_per_seed,
     )
 
@@ -497,13 +504,16 @@ def merge_close_vertices(
     Merge reconstructed vertices that are close in (z, t) space after fitting
     (Allen's pv_beamline_merge_vertices).
 
-    For each pair of fitted vertices, compute a chi2 distance:
-        chi2 = (dz / sigma_z)^2 + (dt / sigma_t)^2
-    where sigma_z = sqrt(cov_zz_i + cov_zz_j), sigma_t = sqrt(cov_tt_i + cov_tt_j).
-    Pairs with chi2 < min_chi2_dist_merge are merged: their track lists are
-    combined, and the merged vertex is re-fitted. A threshold of 0 merges nothing.
+    Vertices are visited in order. For vertex i, the later vertex j with the
+    smallest chi2 distance
 
-    Single pass: find all pairs within threshold, merge each pair directly.
+        chi2 = dz^2 / (cov_zz_i + cov_zz_j) + dt^2 / (cov_tt_i + cov_tt_j)
+
+    below ``min_chi2_dist_merge`` is its merge partner; the vertex with the
+    larger Tukey-weighted track sum is kept and refitted from its fitted
+    position with the assigned tracks of both. Both vertices then take no
+    further part in merging, whether or not the refit succeeded; a singular
+    refit leaves both unchanged. A threshold of 0 merges nothing.
 
     Args:
         event_data_selected: Input track DataFrame, including rows outside the seed window
@@ -515,85 +525,52 @@ def merge_close_vertices(
     Returns:
         None: Modifies vertex_rec_info in-place
     """
-    # Only consider fitted vertices (those with covariance information)
     fitted = [
         v
         for v in vertex_rec_info
         if "Params_rec_z" in v and "cov_22" in v and "cov_33" in v
     ]
-
     if len(fitted) < 2:
         return
-
-    chi2_threshold = min_chi2_dist_merge
-
-    # ------------------------------------------------------------------
-    # Find pairs to merge
-    # ------------------------------------------------------------------
-    pairs_to_merge = []
-    for idx_a in range(len(fitted)):
-        for idx_b in range(idx_a + 1, len(fitted)):
-            vi = fitted[idx_a]
-            vj = fitted[idx_b]
-
-            dz = vi["Params_rec_z"] - vj["Params_rec_z"]
-            dt = vi["Params_rec_t"] - vj["Params_rec_t"]
+    tracks = None
+    consumed = set()
+    for i, vi in enumerate(fitted):
+        if i in consumed:
+            continue
+        best_j, best_chi2 = None, min_chi2_dist_merge
+        for j in range(i + 1, len(fitted)):
+            if j in consumed:
+                continue
+            vj = fitted[j]
             sigma_z_sq = vi["cov_22"] + vj["cov_22"]
             sigma_t_sq = vi["cov_33"] + vj["cov_33"]
-
             if sigma_z_sq <= 0 or sigma_t_sq <= 0:
                 continue
-
+            dz = vi["Params_rec_z"] - vj["Params_rec_z"]
+            dt = vi["Params_rec_t"] - vj["Params_rec_t"]
             chi2 = dz**2 / sigma_z_sq + dt**2 / sigma_t_sq
-
-            if chi2 < chi2_threshold:
-                pairs_to_merge.append((vi, vj, chi2))
-
-    if not pairs_to_merge:
-        return
-
-    tracks = track_arrays(event_data_selected)
-
-    # ------------------------------------------------------------------
-    # Merge each pair: combine tracks, keep the one with more tracks as seed
-    # ------------------------------------------------------------------
-    already_merged = set()  # rec_vertex_id's that have been consumed
-
-    for vi, vj, _chi2 in sorted(pairs_to_merge, key=lambda x: x[2]):
-        if (
-            vi["rec_vertex_id"] in already_merged
-            or vj["rec_vertex_id"] in already_merged
-        ):
+            if chi2 < best_chi2:
+                best_chi2, best_j = chi2, j
+        if best_j is None:
             continue
-
-        # Determine which vertex has more tracks → keep as seed
-        if len(vi["track_index"]) >= len(vj["track_index"]):
-            keep, drop = vi, vj
-        else:
+        vj = fitted[best_j]
+        consumed.update((i, best_j))
+        if vj["n_tracks_weighted"] > vi["n_tracks_weighted"]:
             keep, drop = vj, vi
-
-        # Combine tracks (deduplicate)
-        combined = list(set(keep["track_index"] + drop["track_index"]))
-
-        # Build merged vertex using the kept vertex's fitted position as seed
+        else:
+            keep, drop = vi, vj
+        # Refit the kept vertex from its fitted position with the assigned
+        # tracks of both seeds (each track is assigned to one seed only)
         merged = {
             "rec_vertex_id": keep["rec_vertex_id"],
             "rec_z": keep["Params_rec_z"],
             "rec_t": keep["Params_rec_t"],
             "rec_x": keep["Params_rec_x"],
             "rec_y": keep["Params_rec_y"],
-            "track_index": combined,
+            "track_index": keep["track_index"] + drop["track_index"],
         }
-
-        # Replace keep with merged, remove drop
-        idx_keep = vertex_rec_info.index(keep)
-        vertex_rec_info[idx_keep] = merged
-        vertex_rec_info.remove(drop)
-
-        already_merged.add(vi["rec_vertex_id"])
-        already_merged.add(vj["rec_vertex_id"])
-
-        # Re-fit only this merged vertex (Allen applies no rho2 cut here)
+        if tracks is None:
+            tracks = track_arrays(event_data_selected)
         cache_data = _build_cache_for_vertex(tracks, merged)
         fit_vertices(
             tracks,
@@ -605,13 +582,14 @@ def merge_close_vertices(
             is_adaptive_tukey=is_adaptive_tukey,
         )
         if "Params_rec_x" not in merged:
-            # The merged fit was singular: no vertex, as for a single seed
-            vertex_rec_info.remove(merged)
+            # Singular refit: both vertices survive unchanged (Allen)
+            continue
+        vertex_rec_info[vertex_rec_info.index(keep)] = merged
+        vertex_rec_info.remove(drop)
 
 
 def select_members(event_data_selected, vertex_rec_info, *, max_chi2_tukey):
-    """Final membership of every fitted vertex, as Allen's
-    pv_beamline_merge_vertices writes it: of the tracks assigned to the seed
+    """Legacy filtered-membership helper for historical comparisons: of the tracks assigned to the seed
     (and absorbed by merging), those whose chi2 at the fitted position is below
     the Tukey threshold, i.e. with nonzero weight in the final fit. The
     assignment list is kept as ``assigned_index``; ``track_index`` becomes the

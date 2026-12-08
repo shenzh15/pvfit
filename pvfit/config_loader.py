@@ -165,12 +165,9 @@ class ReconstructionConfig:
     max_track_z0_err: float = 1.5  # mm; .inf: no z0 error cut
     # peak finding (pv_beamline_peak); scaled with the bin area, see below
     min_tracks_in_seed: float = 2.5
-    # track-seed assignment (pv_beamline_assign_tracks): the chi2 to the seed
-    # decides which tracks enter a seed's fit
-    max_track_seed_chi2: float = 10.0
+    # track-seed assignment has no chi2 gate
     min_tracks_per_seed: int = 4  # 0: keep every seed
-    # vertex fit (pv_beamline_fitter): the Tukey threshold weights the tracks
-    # in the fit and decides which of them remain members of the vertex
+    # Tukey fitting/refitting weights; all assigned tracks remain members.
     max_chi2_tukey: float = 12.0
     max_fit_iterations: int = 20
     max_delta_z_converged: float = 0.0005  # mm
@@ -192,7 +189,7 @@ class ReconstructionConfig:
     _ALGORITHM_KEYS = (
         "z_min", "z_max", "n_bins_z", "t_min", "t_max", "n_bins_t",
         "smear_window_nbins", "max_track_beamline_chi2_xy", "max_track_z0_err",
-        "min_tracks_in_seed", "max_track_seed_chi2", "min_tracks_per_seed",
+        "min_tracks_in_seed", "min_tracks_per_seed",
         "max_chi2_tukey", "max_fit_iterations", "max_delta_z_converged",
         "max_vertex_rho2", "min_chi2_dist_merge", "is_adaptive_tukey",
     )  # fmt: skip
@@ -239,7 +236,6 @@ class ReconstructionConfig:
             self,
             (
                 "min_tracks_in_seed",
-                "max_track_seed_chi2",
                 "max_chi2_tukey",
                 "max_delta_z_converged",
             ),
@@ -313,9 +309,11 @@ class ReconstructionConfig:
 
     def as_params(self):
         """The parameter dict the reconstruction modules read: every algorithm
-        key under its own name, plus the derived bin sizes and peak threshold."""
+        key under its own name, plus bin sizes, peak threshold and the
+        derived assignment-stage value for HDF5 provenance."""
         return {
             **{name: getattr(self, name) for name in self._ALGORITHM_KEYS},
+            "max_track_seed_chi2": float("inf"),
             "bin_size_z": self.bin_size_z,
             "bin_size_t": self.bin_size_t,
             "scaled_min_tracks_in_seed": self.scaled_min_tracks_in_seed,

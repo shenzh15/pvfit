@@ -40,18 +40,22 @@ class ReconstructionConfigValidationTests(unittest.TestCase):
             replace(cfg, n_bins_z=0)
 
     def test_shipped_values_are_allens_and_every_parameter_is_recorded(self):
-        # The YAML template carries Allen's beamline PV defaults, with the
-        # assignment cut and the Tukey threshold as separate keys, so the
-        # recorded reco_* attributes of PVFit and Allen outputs are comparable.
+        # The YAML template carries Allen's beamline PV defaults. Assignment has
+        # no chi2 gate; the record holds an infinite assignment stage so that
+        # historical Allen outputs with a finite stage remain comparable.
         cfg = self.build()
-        self.assertEqual(cfg.max_track_seed_chi2, 10.0)
         self.assertEqual(cfg.max_chi2_tukey, 12.0)
         self.assertEqual(cfg.max_vertex_rho2, 0.09)
         self.assertEqual(cfg.min_chi2_dist_merge, 25.0)
         algorithm = cfg.to_mapping()["algorithm"]
-        self.assertIn("max_track_seed_chi2", algorithm)
+        self.assertNotIn("max_track_seed_chi2", algorithm)
         self.assertIn("max_chi2_tukey", algorithm)
         params = cfg.as_params()
+        self.assertEqual(params["max_track_seed_chi2"], float("inf"))
+        self.assertEqual(
+            replace(cfg, max_chi2_tukey=21.5).as_params()["max_track_seed_chi2"],
+            float("inf"),
+        )
         for name in PARAMETER_NAMES:
             if name not in TRACK_INPUT_PARAMETERS:
                 self.assertIn(name, params)
@@ -81,7 +85,6 @@ class ReconstructionConfigValidationTests(unittest.TestCase):
     def test_non_finite_numbers_are_rejected(self):
         for name in (
             "max_chi2_tukey",
-            "max_track_seed_chi2",
             "min_tracks_in_seed",
             "min_chi2_dist_merge",
             "max_delta_z_converged",
@@ -115,6 +118,7 @@ class ReconstructionConfigValidationTests(unittest.TestCase):
             "z0_err_cut",
             "merge_vertices",
             "max_chi2",
+            "max_track_seed_chi2",
         ):
             with self.assertRaisesRegex(ValueError, f"Unknown algorithm keys: {name}"):
                 self.build(**{name: True})

@@ -1,5 +1,4 @@
-"""Assignment and Tukey thresholds are separate, and members are the assigned
-tracks with nonzero Tukey weight at the fitted vertex (Allen's convention)."""
+"""Tukey controls fit weights; assignment and membership remain unfiltered."""
 
 import unittest
 from contextlib import ExitStack
@@ -73,21 +72,37 @@ def chi2_at_fit(tracks, vertex, index):
 
 
 class Chi2ThresholdTests(unittest.TestCase):
-    def test_assignment_uses_max_track_seed_chi2(self):
-        # chi2 11 to the seed: above the assignment cut of 10, below Tukey's 12
+    def test_tukey_changes_weights_without_rejecting_assignment(self):
+        # chi2 11 is assigned at either scale, with zero fit weight at 10.
         tracks = make_tracks([0.0], outlier_chi2=11.0)
-        vertex = process(tracks, [(0.0, 0.0)], default_params())["vertex_rec_info"][0]
-        self.assertEqual(vertex["assigned_index"], [0, 1, 2, 3])
-        self.assertEqual(vertex["track_index"], [0, 1, 2, 3])
+        params = default_params(max_chi2_tukey=10.0)
+        vertex = process(tracks, [(0.0, 0.0)], params)["vertex_rec_info"][0]
+        self.assertEqual(vertex["assigned_index"], [0, 1, 2, 3, 4])
+        self.assertEqual(vertex["track_index"], [0, 1, 2, 3, 4])
         self.assertAlmostEqual(vertex["Params_rec_x"], 0.0)
-        # Loosening only the assignment cut lets it in, weighted by Tukey's 12
-        params = default_params(max_track_seed_chi2=12.0, max_fit_iterations=1)
+        # Changing the single knob changes both acceptance and fit weight.
+        params = default_params(max_chi2_tukey=12.0, max_fit_iterations=1)
         vertex = process(tracks, [(0.0, 0.0)], params)["vertex_rec_info"][0]
         weight = (1.0 - 11.0 / 12.0) ** 2
         self.assertEqual(vertex["assigned_index"], [0, 1, 2, 3, 4])
         self.assertAlmostEqual(
             vertex["Params_rec_x"], tracks.beamPOCA_x.iloc[-1] * weight / (4.0 + weight)
         )
+
+    def test_tukey_boundary_has_zero_weight_but_keeps_assignment(self):
+        from pvfit.fit.utils import getTukeyWeight
+
+        tracks = make_tracks([0.0], outlier_chi2=9.0)
+        arrays = track_arrays(tracks)
+        position = dict(rec_x=0.0, rec_y=0.0, rec_z=0.0, rec_t=0.0)
+        cut = calculate_track_vertex_chi2(
+            extract_track_info_for_chi2(arrays, 4), position
+        )["chi2"]
+        result = process(tracks, [(0.0, 0.0)], default_params(max_chi2_tukey=cut))
+        self.assertEqual(
+            result["vertex_rec_info"][0]["assigned_index"], [0, 1, 2, 3, 4]
+        )
+        self.assertEqual(getTukeyWeight(cut, max_chi2=cut), 0.0)
 
     def test_tukey_weight_uses_max_chi2_tukey(self):
         tracks = make_tracks([0.0], outlier_chi2=9.0)
@@ -104,7 +119,7 @@ class Chi2ThresholdTests(unittest.TestCase):
                 self.assertAlmostEqual(vertex["cov_00"], SIGMA_XY**2 / (4.0 + weight))
                 self.assertEqual(vertex["track_index"], [0, 1, 2, 3, 4])
 
-    def test_members_are_assigned_tracks_with_nonzero_weight_at_the_fit(self):
+    def test_members_remain_assigned_tracks_at_zero_final_weight(self):
         # The four tracks sit 0.05 ns from the seed, so the fitted time moves
         # towards them; the outlier (chi2 9.9 to the seed) is assigned, but at
         # the fitted position its chi2 exceeds the Tukey threshold.
@@ -116,13 +131,13 @@ class Chi2ThresholdTests(unittest.TestCase):
         chi2 = [chi2_at_fit(tracks, vertex, i) for i in vertex["assigned_index"]]
         self.assertGreater(chi2[4], params["max_chi2_tukey"])
         self.assertTrue(all(c < params["max_chi2_tukey"] for c in chi2[:4]))
-        self.assertEqual(vertex["track_index"], [0, 1, 2, 3])
+        self.assertEqual(vertex["track_index"], [0, 1, 2, 3, 4])
         # A looser Tukey threshold keeps it
         loose = default_params(max_fit_iterations=1, max_chi2_tukey=20.0)
         vertex = process(tracks, [(0.0, 0.0)], loose)["vertex_rec_info"][0]
         self.assertEqual(vertex["track_index"], [0, 1, 2, 3, 4])
 
-    def test_merged_vertex_members_are_filtered_at_the_merged_fit(self):
+    def test_merged_vertex_retains_all_assigned_members(self):
         seed_times = [0.0, 0.01]
         tracks = make_tracks(seed_times, outlier_chi2=9.0)
         params = default_params(min_chi2_dist_merge=25.0)

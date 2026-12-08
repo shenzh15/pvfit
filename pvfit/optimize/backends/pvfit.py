@@ -15,7 +15,6 @@ PARAM_COLS = [
     "smear_window_nbins",
     "n_bins_z",
     "n_bins_t",
-    "max_track_seed_chi2",
     "max_chi2_tukey",
     "min_chi2_dist_merge",
     "max_track_beamline_chi2_xy",

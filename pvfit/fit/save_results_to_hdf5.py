@@ -188,13 +188,15 @@ def save_all_events_to_hdf5(
     with h5py.File(output_file, "w") as f:
         f.attrs["n_events"] = len(fit_results)
         f.attrs["source"] = "PVFit"
+        # Provenance of the fixed assignment/member convention, not a switch.
+        f.attrs["assign_all_tracks"] = True
         f.attrs["truth_track_selection"] = "all_input"
         f.attrs["assignment_track_selection"] = "all_input"
         f.attrs["schema_version"] = HDF5_SCHEMA_VERSION
         for key, value in implementation_fingerprint().items():
             f.attrs[key] = value
         f.attrs["truth_min_tracks"] = TRUTH_MIN_TRACKS
-        write_parameters(f.attrs, params)
+        write_parameters(f.attrs, {**params, "max_track_seed_chi2": float("inf")})
         for key, value in (track_input_attributes or {}).items():
             f.attrs[key] = value
         if provenance_path is not None:

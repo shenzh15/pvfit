@@ -88,7 +88,7 @@ class ProvenanceTests(unittest.TestCase):
             save_all_events_to_hdf5(
                 [],
                 output,
-                {**params, "hit_time_resolution_ns": 0.05},
+                {**params, "max_track_seed_chi2": 99.0, "hit_time_resolution_ns": 0.05},
                 provenance_path="manifest.json",
                 track_input_attributes={"track_input_configuration_sha256": "0" * 64},
             )
@@ -97,7 +97,7 @@ class ProvenanceTests(unittest.TestCase):
                 # Every reconstruction parameter is an explicit reco_* attribute
                 recorded = read_parameters(source.attrs)
                 self.assertEqual(recorded["max_chi2_tukey"], 8.0)
-                self.assertEqual(recorded["max_track_seed_chi2"], 10.0)
+                self.assertEqual(recorded["max_track_seed_chi2"], float("inf"))
                 self.assertEqual(recorded["hit_time_resolution_ns"], 0.05)
                 self.assertEqual(
                     set(recorded),

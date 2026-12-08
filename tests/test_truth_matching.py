@@ -166,7 +166,7 @@ class TruthMatchingTests(unittest.TestCase):
     def test_window_excluded_tracks_can_keep_a_seed_alive_by_chi2(self):
         # The fourth compatible track is just outside the seeding window. It
         # must still be assigned, keeping this seed above the four-track minimum.
-        # A fifth track far away in time must still fail the assignment chi2 cut.
+        # The fifth, far-time track remains a member with zero fit weight.
         for boundary in ("t", "z"):
             with self.subTest(boundary=boundary):
                 tracks = self.tracks.copy(deep=True)
@@ -206,19 +206,26 @@ class TruthMatchingTests(unittest.TestCase):
                 )
                 self.assertEqual(result["n_fitted"], 1)
                 vertex = result["vertex_rec_info"][0]
-                self.assertEqual(vertex["track_index"], [0, 1, 2, 3])
+                self.assertEqual(vertex["track_index"], [0, 1, 2, 3, 4])
                 final_position = {
                     f"rec_{coord}": vertex[f"Params_rec_{coord}"] for coord in "xyzt"
                 }
                 self.assertTrue(
                     all(np.isfinite(value) for value in final_position.values())
                 )
+                far_track = extract_track_info_for_chi2(
+                    track_arrays(result["event_data"]), 4
+                )
+                self.assertGreater(
+                    calculate_track_vertex_chi2(far_track, final_position)["chi2"],
+                    params["max_chi2_tukey"],
+                )
                 outside_track = extract_track_info_for_chi2(
                     track_arrays(result["event_data"]), 3
                 )
                 self.assertLess(
                     calculate_track_vertex_chi2(outside_track, final_position)["chi2"],
-                    params["max_track_seed_chi2"],
+                    params["max_chi2_tukey"],
                 )
 
     def test_missing_key_fields_never_fall_back(self):

@@ -14,7 +14,6 @@ from .truth_matching import build_true_vertex_info, select_tracks
 from .vertex_fitter import (
     fit_reconstructed_vertices,
     merge_close_vertices,
-    select_members,
 )
 
 
@@ -115,11 +114,10 @@ def process_event(
     # ------------------------------------------------------------
     # 5. Vertex fitting
     # ------------------------------------------------------------
-    # Window-excluded tracks can still match an existing seed by chi2.
+    # Every finite-score track chooses its closest seed; fitting keeps Tukey weights.
     fit_reconstructed_vertices(
         event_data,
         vertex_rec_info,
-        max_track_seed_chi2=params["max_track_seed_chi2"],
         min_tracks_per_seed=params["min_tracks_per_seed"],
         max_vertex_rho2=params["max_vertex_rho2"],
         **fit_settings,
@@ -137,11 +135,10 @@ def process_event(
         )
 
     # ------------------------------------------------------------
-    # 6. Members: assigned tracks with nonzero Tukey weight at the fitted
-    #    position (Allen's output convention); the assignment list stays
-    #    available as assigned_index
+    # 6. Keep every assigned member, including zero Tukey weight tracks.
     # ------------------------------------------------------------
-    select_members(event_data, vertex_rec_info, max_chi2_tukey=params["max_chi2_tukey"])
+    for vertex in vertex_rec_info:
+        vertex["assigned_index"] = list(vertex["track_index"])
 
     # ------------------------------------------------------------
     # 7. Collect summary numbers

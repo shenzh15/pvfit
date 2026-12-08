@@ -46,12 +46,10 @@ algorithm:
   min_tracks_in_seed: 2.5
 
   # Track-seed assignment (pv_beamline_assign_tracks)
-  max_track_seed_chi2: 10.0   # a track joins its closest seed only below this chi2 to the seed
   min_tracks_per_seed: 4      # drop seeds with fewer tracks and reassign them; 0 keeps all
 
-  # Vertex fit (pv_beamline_fitter). The Tukey threshold weights the tracks in
-  # the fit and decides which assigned tracks remain members of the vertex
-  # (chi2 at the fitted position below it), as Allen writes its vertices.
+  # Tukey fit/refit scale. Assignment has no chi2 gate and retains all members,
+  # including tracks whose fit weight is zero.
   max_chi2_tukey: 12.0
   max_fit_iterations: 20
   max_delta_z_converged: 0.0005  # mm

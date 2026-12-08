@@ -91,7 +91,8 @@ def fill_histogram_for_seedings(event_data, params):
             - z_min, t_min: Histogram boundaries
             - n_bins_z, n_bins_t: Number of histogram bins
             - bin_size_z, bin_size_t: Bin sizes
-            - smear_window_nbins: Half-width of the fixed bin window used for Gaussian smearing
+            - smear_window_nbins: bins on each side of the track's bin that
+              receive its Gaussian weight (2w + 1 bins per axis)
             - max_track_beamline_chi2_xy: tracks with a larger xy chi2 to the
               beamline are skipped (inf: no cut), as in Allen's pv_beamline_histo
             - max_track_z0_err: tracks with a larger z error at the beamline are
@@ -145,15 +146,18 @@ def fill_histogram_for_seedings(event_data, params):
         if zerr >= pp_max_track_z0_err:
             continue
 
-        # Restrict the Gaussian smearing to a fixed window in bin units.
-        minbin_z = max(0, int(zbin - smear_window_size))
-        maxbin_z = min(Nbins_z - 1, int(zbin + smear_window_size))
-        minbin_t = max(0, int(tbin - smear_window_size))
-        maxbin_t = min(Nbins_t - 1, int(tbin + smear_window_size))
+        # Spread the track over the bins int(bin) - w .. int(bin) + w in z and
+        # in t (2w + 1 bins each, clipped to the histogram), as Allen's
+        # pv_beamline_histo does: the Gaussian CDF is evaluated at the 2w + 2
+        # bin edges and each bin receives the difference of its two edges.
+        minbin_z = max(0, int(zbin) - smear_window_size)
+        maxbin_z = min(Nbins_z - 1, int(zbin) + smear_window_size)
+        minbin_t = max(0, int(tbin) - smear_window_size)
+        maxbin_t = min(Nbins_t - 1, int(tbin) + smear_window_size)
 
         # calculate the integral of the gaussian function for z
         cache_integral_z_list = []
-        for zBinp in range(minbin_z, maxbin_z + 1):
+        for zBinp in range(minbin_z, maxbin_z + 2):
             renorm_z = (zmin + (zBinp) * bin_size_z - z[i]) / zerr
             this_integral_z = gauss_integral(renorm_z)
             cache_integral_z_list.append(this_integral_z)
@@ -164,7 +168,7 @@ def fill_histogram_for_seedings(event_data, params):
 
         # calculate the integral of the gaussian function for t
         cache_integral_t_list = []
-        for tBinp in range(minbin_t, maxbin_t + 1):
+        for tBinp in range(minbin_t, maxbin_t + 2):
             renorm_t = (tmin + (tBinp) * bin_size_t - t[i]) / terr
             this_integral_t = gauss_integral(renorm_t)
             cache_integral_t_list.append(this_integral_t)

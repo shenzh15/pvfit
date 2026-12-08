@@ -106,7 +106,10 @@ def load_configuration(inputs, explicit=None):
 
 def configuration_attributes(path):
     """Attributes naming the Allen configuration a converted record came from."""
-    return configuration_file_attributes(path, "allen_configuration")
+    return {
+        **configuration_file_attributes(path, "allen_configuration"),
+        "assign_all_tracks": assignment_mode_from_configuration(_read_json(path)),
+    }
 
 
 def _instance(configuration, algorithm):
@@ -124,6 +127,24 @@ def _instance(configuration, algorithm):
             "cannot tell which reconstruction parameters apply"
         )
     return configuration[matches[0]]
+
+
+def assignment_mode_from_configuration(configuration):
+    """Read historical mode metadata; current kernels have no assignment property."""
+    assign = _instance(configuration, "pv_beamline_assign_tracks")
+    merge = _instance(configuration, "pv_beamline_merge_vertices")
+    if "assign_all_tracks" not in assign and "assign_all_tracks" not in merge:
+        return "maxTrackSeedChi2XYT" not in assign
+    values = [
+        properties.get("assign_all_tracks", False) for properties in (assign, merge)
+    ]
+    if any(not isinstance(value, bool) for value in values):
+        raise ValueError("Historical assign_all_tracks values must be booleans")
+    if values[0] != values[1]:
+        raise ValueError(
+            "Assignment and member-list assign_all_tracks modes must agree"
+        )
+    return values[0]
 
 
 def _value(configuration, algorithm, prop, kind):
@@ -183,8 +204,15 @@ def parameters_from_configuration(configuration):
     ``pv_beamline_merge_vertices``), and the stored bin widths must match the
     edges and counts. Nothing is assumed for a missing property.
     """
+    assignment_mode_from_configuration(configuration)
     values = {}
     for parameter in PARAMETERS:
+        if (
+            parameter.name == "max_track_seed_chi2"
+            and assignment_mode_from_configuration(configuration)
+        ):
+            values[parameter.name] = math.inf
+            continue
         value = _parameter(
             configuration, parameter.name, required=not parameter.optional
         )

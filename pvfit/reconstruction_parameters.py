@@ -3,8 +3,8 @@
 PVFit's reconstruction follows the beamline PV algorithm step by step (seeding
 histogram, peak finding, track-seed assignment, vertex fit, merging), so one
 parameter set describes it and any other implementation of the same algorithm.
-``pvfit fit`` takes the values from its YAML, using one ``max_chi2`` for
-assignment and Tukey fitting and recording it for both stages. An importer
+``pvfit fit`` assigns without a chi2 gate, records an infinite assignment
+threshold, and uses ``max_chi2_tukey`` for fit/refit weights. An importer
 such as ``pvfit convert-allen`` records the producer's actual stage values,
 which may differ. Both store each
 parameter as the root attribute ``reco_<name>`` so analyses and comparisons
@@ -80,7 +80,7 @@ PARAMETERS = (
     Parameter(
         "max_track_seed_chi2",
         float,
-        "a track joins its closest seed only below this xyt chi2",
+        "assignment-stage provenance; infinite for the current unbounded assignment",
     ),
     Parameter(
         "min_tracks_per_seed",
