@@ -190,7 +190,7 @@ known binning; it does not invent the missing fit parameters.
 | `reco_max_track_beamline_chi2_xy` | float | `pv_beamline_histo.maxTrackBLChi2XY` |
 | `reco_max_track_z0_err` | float (mm) | `pv_beamline_histo.pp_maxTrackZ0Err` |
 | `reco_min_tracks_in_seed` | float | `pv_beamline_peak.pp_minTracks` (unscaled; both sides scale it with the bin area) |
-| `reco_max_track_seed_chi2` | float | `pv_beamline_assign_tracks.maxTrackSeedChi2XYT` |
+| `reco_max_track_seed_chi2` | float | historical `pv_beamline_assign_tracks.maxTrackSeedChi2XYT`; `inf` for current unbounded assignment |
 | `reco_min_tracks_per_seed` | int | `pv_beamline_assign_tracks.pp_min_tracks_per_seed` |
 | `reco_max_chi2_tukey` | float | `pv_beamline_fitter.maxChi2Tukey` (also `pv_beamline_merge_vertices`) |
 | `reco_max_fit_iterations` | int | `pv_beamline_fitter.maxFitIter` (also merge) |
@@ -199,19 +199,34 @@ known binning; it does not invent the missing fit parameters.
 | `reco_min_chi2_dist_merge` | float | `pv_beamline_merge_vertices.minChi2Dist` |
 | `input_hit_time_resolution_ns` | float (ns) | `velo_kalman_filter.hit_time_resolution_ns`; a parameter of the track input, not of the vertex reconstruction, recorded when known |
 
-`pvfit fit` takes the values from its `algorithm` section, one key per
-attribute. The beamline xy-chi2, z0-error and vertex-rho2 cuts accept infinite
-thresholds to disable them; a zero merge distance disables merging. Assignment
-and Tukey thresholds must remain finite.
+`pvfit fit` takes its fit/refit scale from `algorithm.max_chi2_tukey`.
+Assignment has no chi2 gate: the writer records `reco_max_track_seed_chi2`
+as `inf`, and all assigned members are retained. Historical imports keep the
+producer's actual assignment-stage value and member convention.
+
+The beamline xy-chi2, z0-error and vertex-rho2 cuts accept infinite thresholds
+to disable them; a zero merge distance disables merging. The Tukey fit scale
+must remain finite.
 
 `rec_vertices/track_indices` lists a vertex's members the way Allen's
 `pv_beamline_merge_vertices` writes them: of the tracks assigned to the seed
-(chi2 to the seed below `max_track_seed_chi2`) and absorbed by merging, those
-whose chi2 at the fitted position is below `max_chi2_tukey`, i.e. with nonzero
-weight in the final fit. PVFit applies the same rule, so a track assigned at
-the seed but rejected by the fit is not a member, and track-based metrics of
-the two producers compare like with like. Seeds whose fit is singular or whose
-fitted position is off the beamline (`max_vertex_rho2`) produce no vertex.
+or absorbed by merging, those whose chi2 at the final fitted position is
+below the Tukey threshold. A track assigned at the seed but rejected by the
+fit is not a member. PVFit applies this same membership rule. Seeds whose
+fit is singular or whose fitted position is off the beamline
+(`max_vertex_rho2`) produce no vertex.
+
+The assignment score is the fit chi2 at the seed, as in Allen's
+`pv_beamline_assign_tracks` since 2026-10-15: the track's x and y are
+extrapolated to the seed z and compared with the beamline using the track's
+beamline-state covariances, and the track time is propagated along z to the
+seed. (Allen builds before that date compared the unpropagated track time.)
+Merging visits the fitted vertices in order and pairs each with its closest
+later partner below `min_chi2_dist_merge`; the vertex with the larger Tukey
+weight sum is kept and refitted with both seeds' assigned tracks, and a
+singular refit leaves both vertices unchanged. On 1000 Allen events with the
+same parameters, PVFit reproduces every seed and vertex, with identical
+members in 998 events ([scripts/compare_reconstructions.py](../scripts/compare_reconstructions.py)).
 
 Parameters of the track input are not PVFit's to set: it records them only when
 `paths.track_input_configuration` names the
@@ -267,7 +282,7 @@ reconstruction decisions with which they were written.
 | Compatible vertex datasets but no schema or reconstruction metadata | Rate analyses can still run; supply the coordinates, memberships and, for resolution-scaled matching, fit errors required by the chosen analyses. |
 | `track_pull` has its required track fields but no `reco_max_chi2_tukey` | Supply an adjacent `reconstruction.yaml` containing the original `algorithm.max_chi2_tukey`, or explicitly set `analysis.track_pull_chi2`. |
 | Track directions, variances or truth memberships needed by a diagnostic are absent | Regenerate HDF5 from the original inputs, through reconstruction or Allen conversion as appropriate. A metadata edit cannot restore missing data. |
-| Tracks were discarded by the old z/t window, or stored memberships still represent seed assignment | Reprocess the original inputs to obtain current truth, fitted positions and final-Tukey memberships. Re-analysis cannot apply a new reconstruction convention to old fitted results. |
+| Tracks were discarded by the old z/t window, or stored memberships still represent seed assignment | Reprocess the original inputs to obtain current truth, fitted positions and complete assigned memberships. Re-analysis cannot apply a new reconstruction convention to old fitted results. |
 | Only the analysis definitions or plotting settings changed | Rerun `pvfit analyze` on the compatible HDF5; reconstruction need not be repeated. |
 
 The [input-track diagnostic](analysis.md#input-track-residual-diagnostics)

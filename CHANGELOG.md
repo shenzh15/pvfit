@@ -2,6 +2,90 @@
 
 ## [Unreleased]
 
+- Add `truth_only` and `single_column` options to `plot_event_histogram`. The
+  single-column layout is 85 mm wide, has no title, marks only the true
+  vertices and passes the PDF through Ghostscript (`gs`) to embed its fonts.
+
+- Add the `allen_spatial` optimization backend: the spatial counterpart of the
+  4D PV algorithm as a separate Allen sequence without time inputs, scored by
+  `pvfit.optimize.spatial_metrics` with the same truth denominator and claim
+  rule. The scorer counts every assigned input row of a surviving vertex,
+  including zero Tukey weight rows, and rejects rows shared between vertices.
+  `configs/allen_spatial.yaml` is a runtime template; no search range is
+  shipped. Condor submission accepts the backend.
+
+- Check `convert-allen` histogram bin centres directly against the configured
+  grid, within 0.1% of a bin. Inferring and rounding the width first rejected
+  valid dumps whose bin width is not a terminating decimal, such as 1.6/120 ns.
+
+- Add the `claim_efficiency_fake` optimization objective: NSGA-II over the one-to-one
+  claim efficiency and fake rate, with optional (default absent) split/merge caps.
+  Both scorers accept `--claim-min-shared-tracks` and then add `claimed_true` and
+  `unclaimed_rec`; existing counts, rates and the default objective are unchanged.
+  Add the `optimization_allen_claim.yaml` template.
+
+- Add the `claim_track` analysis: efficiency and fake rate from one-to-one claims by
+  shared tracks, without recall/purity thresholds. Pairs compete by the existing
+  deferred acceptance (more shared tracks, then the smaller union), with at least
+  `claim_min_shared_tracks` (default 3) shared tracks. Claimed true vertices are
+  efficient; unclaimed reconstructed vertices are fake. Existing rates are unchanged.
+
+- Support an optional per-true merge cap throughout NSGA-II selection, trial reuse,
+  resume checks and Pareto export. The Allen template uses merge ≤ 2.5%, split
+  ≤ 0.5%, and 750 evaluations (population 50).
+
+- Delete successful Allen optimization trial ROOT files after metrics are flushed
+  and the result is committed to Optuna. Keep counts, configurations and logs;
+  retain failed/interrupted ROOT files. Resume interrupted post-commit cleanup
+  without repeating GPU reconstruction. Reject trials that score fewer events
+  than requested, retaining their ROOT for diagnosis.
+
+- Speed up direct Allen ROOT scoring by indexing track keys once per event.
+  Preserve duplicate track rows, truth validation, member ordering, all matching
+  rules and rate populations. Reconstruction and monitor settings are unchanged.
+
+- Make Allen optimization restartable with an atomic sampler/trial checkpoint.
+  Preserve the parameter stream, retry interrupted trials with the same ID,
+  archive partial outputs, and complete journaled results without reconstruction.
+  Count successful evaluations toward the trial budget and stop after a
+  configurable number of consecutive failures (default three). Persist local and
+  Condor batch targets; require the same Optuna version when resuming.
+
+- Configure the Allen search for 750 trials, population 50 and 10000 events
+  from the sorted MDF inputs. Vary seven parameters, explicitly fix the merge
+  distance at 25, widen the shared assignment/Tukey and beamline chi2 ranges,
+  and include the 64-bin time baseline. Use the long scheduler category with a 96-hour whole-study limit;
+  scheduler limits still apply.
+
+- Optimize track efficiency and fake rate with a fixed per-true split constraint
+  (`constraints.max_split_rate_true`, default 0.005). Record all merge and split rates; preserve feasibility in duplicate reuse, Condor snapshots, exports
+  and the two-dimensional Pareto notebook. Pin objectives and configured caps on resume;
+  old four-objective studies require a new study name.
+- Score Allen optimization trials directly from final monitoring ROOT vertices,
+  without HDF5 conversion. Preserve the converter's membership semantics and use
+  the existing overlap counter, read complete events in bounded batches, and retain
+  reconstruction provenance. Full conversion remains available for final analysis.
+
+- Fix three places where `pvfit fit` had drifted from Allen's kernels, found by
+  comparing both on the same 1000 events: the seeding histogram filled only
+  2w of the 2w+1 smearing bins per axis and used a polynomial erf (now the
+  full window and the exact normal CDF, as `pv_beamline_histo`); merging
+  paired vertices by global ascending chi2 and kept the one with more assigned
+  tracks (Allen visits vertices in order, pairs each with its closest later
+  partner and keeps the larger Tukey weight sum); a singular merge refit
+  removed both vertices and a fit turning singular after the first iteration
+  kept its last iterate (Allen keeps both vertices and fails the fit). The
+  same comparison showed that Allen's track-seed assignment compared the
+  unpropagated track time with the seed time while its fit propagates the
+  time along z; Allen's `pv_beamline_assign_tracks` was changed to propagate,
+  as PVFit always did. On 9100 events the propagation raises the track-based
+  efficiency from 0.8283 to 0.8341, lowers the fake rate by 9% and raises the
+  merge rate by 5%; PVFit reproduces the patched Allen vertex for vertex. Before the fixes 299 of the 1000 events had different
+  seeds and 230 different vertex counts, with PVFit's fake rate 13% below
+  Allen's; with the fixes and PVFit temporarily matching the unpropagated
+  assignment, every seed and vertex agreed and the members were identical in
+  998 events. `scripts/compare_reconstructions.py` reproduces the comparison;
+  the synthetic regression baseline was re-frozen.
 - Count all stored true vertices and all nonempty reconstructed vertices in
   rate overall results, independently of plotting bins. Merge complete totals
   and event-level uncertainty statistics across workers. Report bin bounds,
@@ -10,6 +94,13 @@
   preserving per-bin results, figures and reconstruction. Existing HDF5 files
   need analysis only to update the overall results.
 
+- Score optimization trials with `pvfit.optimize.metrics`, a one-pass count of
+  matched, fake, merged and split vertices that writes `objectives.json`,
+  instead of running the binned analyses with their tables and figures. The
+  matching definitions are unchanged; the counted populations agree with the
+  full-population analysis overall results.
+  `execution.metric_workers` sets its worker processes. Trial directories no
+  longer hold `analysis.yaml` or analysis CSVs.
 - Widen the rate uncertainties by an event-level design effect: every rate
   counter closes each event and accumulates the sums needed for the
   ratio-estimator (cluster) variance, and the Clopper-Pearson errors are
@@ -53,19 +144,25 @@
   `pvfit/reconstruction_parameters.py`, Allen mapping in `pvfit/allen.py`).
   The `algorithm` YAML keys take the same names; the on/off flags are gone
   (an infinite threshold disables a track or vertex cut, `0` disables merging;
-  assignment and Tukey thresholds stay finite). The optimizer search space
-  uses the same names and varies the assignment cut and the Tukey threshold
-  separately. The JSON attributes `reconstruction_parameters`,
+  the Tukey threshold stays finite). The optimizer search space uses the same
+  names. The JSON
+  attributes `reconstruction_parameters`,
   `allen_configuration` and `reconstruction_max_chi2` are no longer written;
   `track_pull` reads `reco_max_chi2_tukey`. Old YAML keys are not aliases, and
   the old attribute is not a threshold fallback: see
   [older HDF5 files](docs/data-format.md#older-hdf5-files).
-- Match Allen's fit in PVFit: separate assignment cut (`max_track_seed_chi2`,
-  10) and Tukey threshold (`max_chi2_tukey`, 12); configurable iteration count
+- Assign every input track with a finite score to its closest seed, without a
+  chi2 gate, in PVFit and in the Allen optimizer. A vertex's members are all its
+  assigned tracks, including tracks with zero Tukey weight. `max_chi2_tukey`
+  (default 12) sets only the Tukey fit/refit weights. Remove
+  `max_track_seed_chi2` from native configuration and search spaces; there is
+  no assignment mode switch. New HDF5 files record
+  `reco_max_track_seed_chi2 = inf`; historical HDF5 and Allen imports keep their
+  finite stage values. Existing studies require a new study name.
+- Match Allen's fit in PVFit: configurable iteration count
   and convergence step; seeds whose fit is singular or whose fitted position
   lies farther than `sqrt(max_vertex_rho2)` from the beamline produce no
-  vertex; a vertex's members are the assigned tracks with nonzero Tukey weight
-  at the fitted position, as Allen writes them. Fitted values and memberships
+  vertex. Fitted values and memberships
   change; the synthetic regression baseline was re-frozen after review.
 - Add `pvfit convert-allen`: Allen's monitoring ROOT output (tracks, effective
   truth, seeding histogram, peaks, merged vertices) becomes a PVFit HDF5 file,

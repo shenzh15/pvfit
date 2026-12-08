@@ -188,6 +188,18 @@ denominators; the converter records it as `truth_min_tracks`. It does not remove
 input track rows or events, or alter Allen's reconstructed vertices. Use the same
 truth selection when comparing producers. See [truth association](data-format.md#truth-association).
 
+### Comparing two reconstructions
+
+`scripts/compare_reconstructions.py` pairs the events of two PVFit HDF5 files
+by their true vertices and reports, stage by stage, where the reconstructions
+differ: seeding-track counts, the largest histogram difference, seed and
+vertex counts, member-set agreement and the six overall track-based rates.
+Use it to check a PVFit run against a converted Allen file of the same events:
+
+```bash
+uv run python scripts/compare_reconstructions.py output/pvfit/fit_results.h5 output/allen/fit_results.h5
+```
+
 ## Snakemake
 
 ```bash
@@ -270,9 +282,8 @@ also maps these parameters to the supported Allen sequence.
 | `max_track_beamline_chi2_xy` | `10.0` | skip tracks with a larger xy chi2 to the beamline |
 | `max_track_z0_err` | `1.5` mm | skip tracks with a larger z error at the beamline |
 | `min_tracks_in_seed` | `2.5` | 3×3 integral a histogram maximum needs — **see the scaling note below** |
-| `max_track_seed_chi2` | `10.0` | a track joins its closest seed only below this chi2 to the seed; decides who enters a fit |
 | `min_tracks_per_seed` | `4` | drop seeds with fewer tracks and reassign them; `0` keeps every seed |
-| `max_chi2_tukey` | `12.0` | Tukey bisquare threshold of the track chi2 in the fit; assigned tracks above it at the fitted position get zero weight and are not members of the vertex |
+| `max_chi2_tukey` | `12.0` | Tukey fit/refit scale; assignment has no chi2 gate and all assigned members are retained |
 | `max_fit_iterations` | `20` | iterations of the vertex fit |
 | `max_delta_z_converged` | `0.0005` mm | the fit stops once a z step is smaller |
 | `max_vertex_rho2` | `0.09` mm² | drop fitted vertices farther from the beamline |
@@ -289,9 +300,10 @@ also maps these parameters to the supported Allen sequence.
 
 `ReconstructionConfig` and `AnalysisConfig` in `pvfit/config_loader.py`
 hold defaults and derived values. Both reject unknown keys before execution,
-and older YAML keys are not aliases for the current names (the former
-`algorithm.max_chi2` maps to neither `max_track_seed_chi2` nor
-`max_chi2_tukey`). Migrating settings and results from earlier versions is
+and older YAML keys are not aliases for the current names. Use only
+`algorithm.max_chi2_tukey` for Tukey fitting; remove the former
+`algorithm.max_track_seed_chi2` key. `algorithm.max_chi2` is also unsupported.
+Migrating settings and results from earlier versions is
 described once, under [older HDF5 files](data-format.md#older-hdf5-files).
 
 ### Analysis settings
@@ -372,3 +384,8 @@ key or event. Use `--debug` for a traceback.
 | Unknown configuration key | The YAML uses an obsolete name or a key from another stage. | Compare with `pvfit init-config` templates in a new directory; migrate the original values rather than replacing them with current defaults. |
 | Requested histogram identity is absent or ambiguous | The run/event selection does not identify one stored event. | Check the event attributes and supply both identity values; see [histogram selection](analysis.md#event-histogram-selection). |
 | Memory exhaustion or a full scratch disk | Input loading, concurrent workers or retained diagnostic columns exceed resources. | Read [reconstruction memory](#reconstruction-workers-and-memory) or [analysis memory](#parallel-analysis), reduce the sample/concurrency as appropriate, and choose scratch storage with enough space. |
+
+All finite-score tracks choose their closest seed without an assignment threshold.
+The output retains every assigned member of surviving vertices, including zero
+Tukey weight tracks. This behavior has no switch. Seed and fit rejection can
+still leave tracks without a final vertex.

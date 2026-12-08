@@ -25,6 +25,7 @@ implementation checks.
 | `efficiency_geo` | `EfficiencyGeo` | reconstruction efficiency, fixed and resolution-scaled `(z, t)` ellipses |
 | `fake_rate_track` | `FakeTrack` | fake vertex rate, track-based matching |
 | `fake_rate_geo` | `FakeGeo` | fake vertex rate, fixed and resolution-scaled `(z, t)` ellipses |
+| `claim_track` | `ClaimTrack` | efficiency and fake rate from one-to-one claims by shared tracks, without recall/purity thresholds |
 | `merge_rate` | `MergeTrack` | vertex merge rate |
 | `split_rate` | `SplitTrack` | vertex split rate |
 | `merge_rate_geo` | `MergeGeo` | merge rate, true vertices inside one rec ellipse (fixed and resolution-scaled) |
@@ -206,6 +207,18 @@ true vertex shares at least one track with it and satisfies either
 pair remains a candidate: one true vertex can support several reconstructed
 vertices, and one reconstructed vertex can have several true candidates.
 Fake classification uses no best-candidate choice, competition or retries.
+
+One-to-one claim efficiency and fake rate (`claim_track`) use no recall or
+purity threshold. Every reconstructed and true vertex sharing at least
+`claim_min_shared_tracks` tracks (default 3) is a candidate pair. Pairs compete
+by the same deferred acceptance as the geometric efficiencies, with the score
+(more shared tracks, then the smaller union of both track sets, then the smaller
+rec and true IDs); a vertex that loses keeps competing for its next candidate.
+The claimed true vertices are efficient and the nonempty reconstructed vertices
+without a claim are fake. A rec claims at most one true vertex, so a merge costs
+efficiency, and split copies beyond the claiming one count as fake. Because only
+the majority owner matters, these two rates do not change when a vertex's member
+list gains or loses a few tracks.
 Track-based merge rate counts a merge when one reconstructed vertex reaches
 the recall threshold for multiple true vertices. Split rate counts a split
 when multiple reconstructed vertices reach the purity threshold for one true
